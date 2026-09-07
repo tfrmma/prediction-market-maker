@@ -5,51 +5,60 @@ manager, hedge engine and risk engine together and runs the strategy loop.
 RiskEngine runs independently and owns kill_event; everything else checks
 it before acting.
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import signal
-import sys
 import time
-from typing import Dict, List, Optional
 
 import aiohttp
 import structlog
 
 try:
-    import uvloop   # Linux/macOS only, no Windows support upstream
+    import uvloop  # Linux/macOS only, no Windows support upstream
 except ImportError:
     uvloop = None
 
-from config.settings import Settings, get_settings, Venue
+from config.settings import Settings, Venue, get_settings
+from src.data.base_feed import FeedHealth, FeedStatus
+from src.data.categorical_book import CategoricalBookAggregator
+from src.data.kalshi_feed import KalshiFeed, KalshiOwnFill
 from src.data.polymarket_feed import (
-    PolymarketFeed, PolyMarket, PolymarketUserFeed, PolyOwnFill,
+    PolyMarket,
+    PolymarketFeed,
+    PolymarketUserFeed,
+    PolyOwnFill,
 )
 from src.data.polymarket_market_resolver import PolymarketMarketResolver, ResolvedMarket
-from src.data.kalshi_feed import KalshiFeed, KalshiOwnFill
-from src.data.unified_book import BookRegistry, MarketState, BookSource
-from src.data.base_feed import FeedHealth, FeedStatus
-from src.pricing.fair_value import FairValueEngine, ASBinaryParams, ParameterCalibrator, FairValueResult
-from src.pricing.sizing import compute_order_size_usd
-from src.data.categorical_book import CategoricalBookAggregator
-from src.pricing.covariance import CategoricalCovarianceEstimator
-from src.pricing.categorical_fair_value import (
-    CategoricalFairValueEngine, CategoricalASParams, CategoricalParameterCalibrator,
-)
-from src.pricing.categorical_skew import CategoricalSkewEngine
+from src.data.unified_book import BookRegistry, BookSource, MarketState
 from src.execution.eip712_signer import EIP712Signer
+from src.execution.kalshi_auth import KalshiRsaSigner
+from src.execution.kalshi_order_manager import KalshiOrderManager
 from src.execution.order_manager import OrderManager
 from src.execution.order_types import FlickeringFilter
 from src.execution.polymarket_auth import PolyL2Auth, PolyL2Credentials
-from src.execution.kalshi_auth import KalshiRsaSigner
-from src.execution.kalshi_order_manager import KalshiOrderManager
 from src.execution.reconciliation import StartupReconciler
 from src.hedging.delta_hedge import HedgeEngine
-from src.hedging.hyperliquid_signer import HyperliquidSigner
 from src.hedging.hyperliquid_price_feed import HyperliquidPriceFeed
-from src.risk.engine import RiskEngine
+from src.hedging.hyperliquid_signer import HyperliquidSigner
 from src.inventory.manager import InventoryManager
+from src.pricing.categorical_fair_value import (
+    CategoricalASParams,
+    CategoricalFairValueEngine,
+    CategoricalParameterCalibrator,
+)
+from src.pricing.categorical_skew import CategoricalSkewEngine
+from src.pricing.covariance import CategoricalCovarianceEstimator
+from src.pricing.fair_value import (
+    ASBinaryParams,
+    FairValueEngine,
+    FairValueResult,
+    ParameterCalibrator,
+)
+from src.pricing.sizing import compute_order_size_usd
+from src.risk.engine import RiskEngine
 
 logger = structlog.get_logger(__name__)
 
@@ -57,67 +66,67 @@ logger = structlog.get_logger(__name__)
 class Orchestrator:
     """Owns the lifecycle of the whole market making stack."""
 
-    STRATEGY_LOOP_INTERVAL_S: float = 0.1   # 100ms quoting cycle
-    CALIBRATION_INTERVAL_S: float  = 300.0  # re-calibrate params every 5 min
+    STRATEGY_LOOP_INTERVAL_S: float = 0.1  # 100ms quoting cycle
+    CALIBRATION_INTERVAL_S: float = 300.0  # re-calibrate params every 5 min
     FEED_DOWN_KILL_THRESHOLD_S: float = 15.0  # a feed dark this long trips the kill switch
 
     def __init__(self, settings: Settings):
-        self._cfg         = settings
-        self._kill_event  = asyncio.Event()
+        self._cfg = settings
+        self._kill_event = asyncio.Event()
         self._state_queue: asyncio.Queue[MarketState] = asyncio.Queue(maxsize=1000)
-        self._feed_queue:  asyncio.Queue = asyncio.Queue(maxsize=5000)
-        self._fill_queue:  asyncio.Queue = asyncio.Queue(maxsize=1000)
+        self._feed_queue: asyncio.Queue = asyncio.Queue(maxsize=5000)
+        self._fill_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._health_queue: asyncio.Queue = asyncio.Queue(maxsize=500)
 
         # Per-market state
-        self._last_mid:  Dict[str, float] = {}
-        self._params:    Dict[str, ASBinaryParams] = {}
-        self._calibrators: Dict[str, ParameterCalibrator] = {}
+        self._last_mid: dict[str, float] = {}
+        self._params: dict[str, ASBinaryParams] = {}
+        self._calibrators: dict[str, ParameterCalibrator] = {}
 
         # Categorical (N-outcome) events, keyed by event_id. market_to_event
         # is the reverse lookup the strategy loop uses to route a single
         # outcome's update through the basket pipeline instead of the
         # per-market binary one, see _handle_categorical_update.
-        self._market_to_event: Dict[str, str] = {}
-        self._categorical_aggregators: Dict[str, CategoricalBookAggregator] = {}
-        self._categorical_cov: Dict[str, CategoricalCovarianceEstimator] = {}
-        self._categorical_params: Dict[str, CategoricalASParams] = {}
-        self._categorical_calibrators: Dict[str, CategoricalParameterCalibrator] = {}
-        self._categorical_last_p: Dict[str, float] = {}   # per outcome market_id
+        self._market_to_event: dict[str, str] = {}
+        self._categorical_aggregators: dict[str, CategoricalBookAggregator] = {}
+        self._categorical_cov: dict[str, CategoricalCovarianceEstimator] = {}
+        self._categorical_params: dict[str, CategoricalASParams] = {}
+        self._categorical_calibrators: dict[str, CategoricalParameterCalibrator] = {}
+        self._categorical_last_p: dict[str, float] = {}  # per outcome market_id
 
         # Core components (initialized in setup())
         self._book_registry: BookRegistry = None
         self._pricing_engine = FairValueEngine()
         self._categorical_fv_engine = CategoricalFairValueEngine()
         self._categorical_skew_engine = CategoricalSkewEngine()
-        self._risk_engine:   RiskEngine = None
+        self._risk_engine: RiskEngine = None
         self._order_manager: OrderManager = None
         self._kalshi_order_manager: KalshiOrderManager = None
-        self._hedge_engine:  HedgeEngine = None
+        self._hedge_engine: HedgeEngine = None
         self._hl_price_feed: HyperliquidPriceFeed = None
-        self._signer:        EIP712Signer = None
+        self._signer: EIP712Signer = None
         # single source of truth for position/collateral
         self._inventory_mgr: InventoryManager = None
         # condition_id -> ResolvedMarket (real token ids, neg_risk, tick size)
-        self._resolved_poly: Dict[str, ResolvedMarket] = {}
+        self._resolved_poly: dict[str, ResolvedMarket] = {}
         # condition_id / kalshi ticker -> our market_id key. Fill events
         # come back keyed by the venue's own identifier, not ours.
-        self._condition_to_mid: Dict[str, str] = {}
+        self._condition_to_mid: dict[str, str] = {}
         # last FeedHealth seen per feed name, health_queue used to just
         # get filled and never drained
-        self._feed_health: Dict[str, FeedHealth] = {}
+        self._feed_health: dict[str, FeedHealth] = {}
 
     async def run(self) -> None:
         """Start all subsystems and run until kill signal."""
         await self._setup()
 
         tasks = [
-            asyncio.create_task(self._run_feeds(),      name="feeds"),
-            asyncio.create_task(self._strategy_loop(),  name="strategy"),
+            asyncio.create_task(self._run_feeds(), name="feeds"),
+            asyncio.create_task(self._strategy_loop(), name="strategy"),
             asyncio.create_task(self._risk_engine.run(), name="risk"),
             asyncio.create_task(self._calibration_loop(), name="calibrator"),
-            asyncio.create_task(self._monitor_kill(),    name="kill_monitor"),
-            asyncio.create_task(self._health_monitor(),  name="health_monitor"),
+            asyncio.create_task(self._monitor_kill(), name="kill_monitor"),
+            asyncio.create_task(self._health_monitor(), name="health_monitor"),
         ]
         if self._hl_price_feed is not None:
             tasks.append(asyncio.create_task(self._hl_price_feed.run(), name="hl_price_feed"))
@@ -134,7 +143,7 @@ class Orchestrator:
     # Setup
     async def _setup(self) -> None:
         poly_creds = self._cfg.polymarket
-        hl_creds   = self._cfg.hyperliquid
+        hl_creds = self._cfg.hyperliquid
 
         # EIP-712 signer
         if poly_creds:
@@ -148,22 +157,22 @@ class Orchestrator:
         # without this OrderManager's requests go out unauthenticated and 401
         l2_auth = None
         if poly_creds and self._signer is not None:
-            l2_auth = PolyL2Auth(PolyL2Credentials(
-                api_key=poly_creds.api_key,
-                secret=poly_creds.api_secret,
-                passphrase=poly_creds.api_passphrase,
-                address=self._signer.address,
-            ))
+            l2_auth = PolyL2Auth(
+                PolyL2Credentials(
+                    api_key=poly_creds.api_key,
+                    secret=poly_creds.api_secret,
+                    passphrase=poly_creds.api_passphrase,
+                    address=self._signer.address,
+                )
+            )
 
         # resolve real yes/no token ids + neg_risk off the CLOB, the old
         # condition_id + "_YES" placeholder never matched anything real
         poly_market_ids = [
-            mid for mid, mconf in self._cfg.markets.items()
-            if mconf.venue == Venue.POLYMARKET
+            mid for mid, mconf in self._cfg.markets.items() if mconf.venue == Venue.POLYMARKET
         ]
         kalshi_market_ids = [
-            mid for mid, mconf in self._cfg.markets.items()
-            if mconf.venue == Venue.KALSHI
+            mid for mid, mconf in self._cfg.markets.items() if mconf.venue == Venue.KALSHI
         ]
         if poly_market_ids and poly_creds:
             resolver = PolymarketMarketResolver(self._cfg.poly_rest_url, self._http_session)
@@ -205,21 +214,21 @@ class Orchestrator:
             self._inventory_mgr.register_account("polymarket", "pUSD", balance=poly_balance)
         if self._cfg.kalshi:
             kalshi_balance = await reconciler.fetch_kalshi_balance(
-                self._cfg.kalshi_rest_url, self._cfg.kalshi.api_key_id, kalshi_rsa,
+                self._cfg.kalshi_rest_url,
+                self._cfg.kalshi.api_key_id,
+                kalshi_rsa,
             )
             self._inventory_mgr.register_account("kalshi", "USD", balance=kalshi_balance)
 
         # Book registry
         self._book_registry = BookRegistry(self._state_queue)
         for mid, mconf in self._cfg.markets.items():
-            source = (BookSource.POLYMARKET
-                      if mconf.venue == Venue.POLYMARKET
-                      else BookSource.KALSHI)
+            source = BookSource.POLYMARKET if mconf.venue == Venue.POLYMARKET else BookSource.KALSHI
             self._book_registry.register(mid, source, mconf.resolution_ts)
             self._inventory_mgr.register_market(mid, mconf.venue.value)
             self._condition_to_mid[mconf.condition_id] = mid
-            self._last_mid[mid]  = 0.0
-            self._params[mid]    = ASBinaryParams()
+            self._last_mid[mid] = 0.0
+            self._params[mid] = ASBinaryParams()
             self._calibrators[mid] = ParameterCalibrator(ASBinaryParams())
 
         # Categorical event groups: build one aggregator + covariance
@@ -227,14 +236,18 @@ class Orchestrator:
         # event_id so the strategy loop knows to route it differently.
         for event_id, group in self._cfg.event_groups.items():
             self._categorical_aggregators[event_id] = CategoricalBookAggregator(
-                event_id, group.outcome_ids,
+                event_id,
+                group.outcome_ids,
             )
             self._categorical_cov[event_id] = CategoricalCovarianceEstimator(
-                event_id, group.outcome_ids, correlation_window_s=group.correlation_window_s,
+                event_id,
+                group.outcome_ids,
+                correlation_window_s=group.correlation_window_s,
             )
             self._categorical_params[event_id] = CategoricalASParams()
             self._categorical_calibrators[event_id] = CategoricalParameterCalibrator(
-                event_id, self._categorical_params[event_id],
+                event_id,
+                self._categorical_params[event_id],
             )
             for mid in group.outcome_ids:
                 self._market_to_event[mid] = event_id
@@ -274,10 +287,13 @@ class Orchestrator:
 
         # Hedge engine
         if hl_creds:
-            coins = sorted({
-                mconf.underlying_symbol for mconf in self._cfg.markets.values()
-                if mconf.underlying_symbol
-            })
+            coins = sorted(
+                {
+                    mconf.underlying_symbol
+                    for mconf in self._cfg.markets.values()
+                    if mconf.underlying_symbol
+                }
+            )
             self._hl_price_feed = HyperliquidPriceFeed(self._cfg.hl_rest_url, coins)
             hl_signer = HyperliquidSigner(
                 hl_creds.private_key,
@@ -299,10 +315,7 @@ class Orchestrator:
         tasks = []
 
         # Polymarket feed
-        poly_markets_cfg = [
-            m for m in self._cfg.markets.values()
-            if m.venue == Venue.POLYMARKET
-        ]
+        poly_markets_cfg = [m for m in self._cfg.markets.values() if m.venue == Venue.POLYMARKET]
         if poly_markets_cfg and self._cfg.polymarket:
             poly_markets = [
                 PolyMarket(
@@ -343,10 +356,7 @@ class Orchestrator:
             tasks.append(asyncio.create_task(self._fill_dispatch(), name="fill_dispatch"))
 
         # Kalshi feed
-        kalshi_cfg = [
-            m for m in self._cfg.markets.values()
-            if m.venue == Venue.KALSHI
-        ]
+        kalshi_cfg = [m for m in self._cfg.markets.values() if m.venue == Venue.KALSHI]
         if kalshi_cfg and self._cfg.kalshi:
             feed = KalshiFeed(
                 ws_url=self._cfg.kalshi_ws_url,
@@ -364,23 +374,19 @@ class Orchestrator:
         async def dispatch():
             while not self._kill_event.is_set():
                 try:
-                    event = await asyncio.wait_for(
-                        self._feed_queue.get(), timeout=1.0
-                    )
+                    event = await asyncio.wait_for(self._feed_queue.get(), timeout=1.0)
                     if isinstance(event, KalshiOwnFill):
                         await self._handle_kalshi_fill(event)
                         continue
                     await self._book_registry.process(event)
-                    self._risk_engine.on_book_update(
-                        "", time.monotonic()
-                    )
-                except asyncio.TimeoutError:
+                    self._risk_engine.on_book_update("", time.monotonic())
+                except TimeoutError:
                     continue
 
         tasks.append(asyncio.create_task(dispatch(), name="dispatch"))
         await asyncio.gather(*tasks)
 
-    def _correlated_exposure_usd(self, market_id: str, underlying_symbol: Optional[str]) -> float:
+    def _correlated_exposure_usd(self, market_id: str, underlying_symbol: str | None) -> float:
         """
         Sum of abs(net_delta_usd) across every OTHER market that shares
         this one's underlying_symbol. Two markets on the same underlying
@@ -403,7 +409,9 @@ class Orchestrator:
         return total
 
     # Fill dispatch
-    def _apply_fill(self, market_id: str, order_id: str, side: str, price: float, size: float) -> None:
+    def _apply_fill(
+        self, market_id: str, order_id: str, side: str, price: float, size: float
+    ) -> None:
         """Shared by both venues: push the fill through OrderManager,
         InventoryManager (source of truth), and RiskEngine."""
         mconf = self._cfg.markets.get(market_id)
@@ -458,7 +466,7 @@ class Orchestrator:
         while not self._kill_event.is_set():
             try:
                 ev = await asyncio.wait_for(self._fill_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             if not isinstance(ev, PolyOwnFill):
@@ -477,10 +485,8 @@ class Orchestrator:
         instead, see _handle_categorical_update."""
         while not self._kill_event.is_set():
             try:
-                state: MarketState = await asyncio.wait_for(
-                    self._state_queue.get(), timeout=1.0
-                )
-            except asyncio.TimeoutError:
+                state: MarketState = await asyncio.wait_for(self._state_queue.get(), timeout=1.0)
+            except TimeoutError:
                 continue
 
             if self._kill_event.is_set():
@@ -513,7 +519,7 @@ class Orchestrator:
 
             # Compute fair value
             params = self._params[mid_id]
-            apply_bias = (mconf.venue == Venue.KALSHI)
+            apply_bias = mconf.venue == Venue.KALSHI
             fv = self._pricing_engine.compute(
                 state=state,
                 inventory_q=self._inventory_mgr.get_net_qty(mid_id),
@@ -536,13 +542,15 @@ class Orchestrator:
 
             await self._place_quotes_and_hedge(mid_id, mconf, state, fv)
 
-    async def _handle_categorical_update(self, event_id: str, mid_id: str, state: MarketState) -> None:
+    async def _handle_categorical_update(
+        self, event_id: str, mid_id: str, state: MarketState
+    ) -> None:
         """One outcome's update, buffered until every outcome in the event
         has reported at least once, then the whole basket is priced and
         quoted together so the N outcomes stay consistent."""
         basket = self._categorical_aggregators[event_id].update(mid_id, state)
         if basket is None:
-            return   # still waiting on the rest of this event's outcomes
+            return  # still waiting on the rest of this event's outcomes
 
         cov_est = self._categorical_cov[event_id]
         cov_est.observe(basket)
@@ -556,7 +564,9 @@ class Orchestrator:
             delta_ln_p = math.log(max(outcome_state.p_mid, 1e-6)) - math.log(max(prev_p, 1e-6))
             self._categorical_last_p[oid] = outcome_state.p_mid
             calibrator.observe_flow(
-                cvd=outcome_state.cvd, ofi_norm=outcome_state.imbalance, delta_ln_p_next=delta_ln_p,
+                cvd=outcome_state.cvd,
+                ofi_norm=outcome_state.imbalance,
+                delta_ln_p_next=delta_ln_p,
             )
 
         params = self._categorical_params[event_id]
@@ -614,7 +624,9 @@ class Orchestrator:
             is_stale=fv_result.is_stale,
         )
 
-    async def _place_quotes_and_hedge(self, mid_id: str, mconf, state: MarketState, fv: FairValueResult) -> None:
+    async def _place_quotes_and_hedge(
+        self, mid_id: str, mconf, state: MarketState, fv: FairValueResult
+    ) -> None:
         """Size, quote and (if configured) hedge one market. Shared by the
         binary and categorical paths, fv only ever needs to look like a
         FairValueResult, see _to_fair_value_result for the categorical side."""
@@ -624,7 +636,9 @@ class Orchestrator:
                 sigma=state.realized_vol_1m,
                 free_collateral_usd=self._inventory_mgr.get_free_collateral(mconf.venue.value),
                 risk_profile=mconf.risk,
-                correlated_exposure_usd=self._correlated_exposure_usd(mid_id, mconf.underlying_symbol),
+                correlated_exposure_usd=self._correlated_exposure_usd(
+                    mid_id, mconf.underlying_symbol
+                ),
             )
             if mconf.venue == Venue.POLYMARKET:
                 resolved = self._resolved_poly.get(mid_id)
@@ -709,7 +723,8 @@ class Orchestrator:
             for event_id, cov_est in self._categorical_cov.items():
                 group = self._cfg.event_groups[event_id]
                 current_p_mid = {
-                    oid: self._categorical_last_p[oid] for oid in group.outcome_ids
+                    oid: self._categorical_last_p[oid]
+                    for oid in group.outcome_ids
                     if oid in self._categorical_last_p
                 }
                 if len(current_p_mid) == len(group.outcome_ids):
@@ -726,8 +741,12 @@ class Orchestrator:
         for mid in self._cfg.markets:
             try:
                 await self._order_manager._cancel_all(mid, reason="kill_switch")
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 -- must never let one
+                # market's cancel failure stop the rest from being attempted
+                # Kill-switch cancel failing silently is exactly the kind of
+                # thing that must be loud: the operator needs to know a
+                # resting order may still be live after an emergency stop.
+                logger.error("kill_switch_cancel_failed", market_id=mid, error=str(exc))
 
     async def _health_monitor(self) -> None:
         """
@@ -743,14 +762,12 @@ class Orchestrator:
         Per-feed downtime tracking here is what actually catches that.
         """
         STALE_LAG_MS = 2_000.0
-        down_since: Dict[str, float] = {}
+        down_since: dict[str, float] = {}
         killed_for: set = set()
 
         while not self._kill_event.is_set():
             try:
-                health: FeedHealth = await asyncio.wait_for(
-                    self._health_queue.get(), timeout=1.0
-                )
+                health: FeedHealth = await asyncio.wait_for(self._health_queue.get(), timeout=1.0)
                 prev = self._feed_health.get(health.venue)
                 self._feed_health[health.venue] = health
 
@@ -778,8 +795,8 @@ class Orchestrator:
                 if health.status != FeedStatus.CONNECTED:
                     down_since.setdefault(health.venue, time.monotonic())
 
-            except asyncio.TimeoutError:
-                pass   # still fall through to the downtime check below
+            except TimeoutError:
+                pass  # still fall through to the downtime check below
 
             now = time.monotonic()
             for venue, since in down_since.items():
@@ -791,7 +808,7 @@ class Orchestrator:
                         f"down for {downtime:.1f}s (threshold {self.FEED_DOWN_KILL_THRESHOLD_S:.0f}s)",
                     )
 
-    def get_feed_health(self) -> Dict[str, FeedHealth]:
+    def get_feed_health(self) -> dict[str, FeedHealth]:
         """Latest known health per feed, for whatever wants to surface it
         (a /health endpoint, a dashboard, alerting, take your pick)."""
         return dict(self._feed_health)
@@ -836,5 +853,8 @@ if __name__ == "__main__":
     if uvloop is not None:
         uvloop.install()
     else:
-        logger.warning("uvloop_unavailable", detail="falling back to the default asyncio event loop")
+        logger.warning(
+            "uvloop_unavailable",
+            detail="falling back to the default asyncio event loop",
+        )
     asyncio.run(main())

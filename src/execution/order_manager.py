@@ -7,20 +7,31 @@ Reprice if |current_quote - new_quote| > min_edge_bps / 2. Always cancel
 on state.is_stale or a kill signal from RiskEngine. Won't reprice within
 50ms of the last placement, mostly to avoid chasing our own tail.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 import time
-from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 import structlog
 
 from config.settings import RiskProfile
 from src.data.unified_book import MarketState
-from src.execution.eip712_signer import EIP712Signer, OrderParams, OrderSide, SignedOrder
-from src.execution.order_types import FlickeringFilter, ManagedOrder, OrderSideStr, OrderStatus, round_to_tick
+from src.execution.eip712_signer import (
+    EIP712Signer,
+    OrderParams,
+    OrderSide,
+    SignedOrder,
+)
+from src.execution.order_types import (
+    FlickeringFilter,
+    ManagedOrder,
+    OrderSideStr,
+    OrderStatus,
+    round_to_tick,
+)
 from src.execution.polymarket_auth import PolyL2Auth
 from src.pricing.fair_value import FairValueResult
 
@@ -33,7 +44,7 @@ class OrderManager:
     flickering suppression, fill bookkeeping."""
 
     # Minimum time between cancel-and-replace to suppress latency arb
-    MIN_REPRICE_INTERVAL_S: float = 0.050   # 50ms
+    MIN_REPRICE_INTERVAL_S: float = 0.050  # 50ms
     # Minimum price move to justify a cancel/replace (as fraction of spread)
     REPRICE_THRESHOLD_FRAC: float = 0.30
 
@@ -43,24 +54,26 @@ class OrderManager:
         signer: EIP712Signer,
         risk_profile: RiskProfile,
         rest_url: str,
-        flickering_filter: Optional[FlickeringFilter] = None,
-        l2_auth: Optional[PolyL2Auth] = None,
+        flickering_filter: FlickeringFilter | None = None,
+        l2_auth: PolyL2Auth | None = None,
     ):
-        self._session   = http_session
-        self._signer    = signer
-        self._risk      = risk_profile
-        self._rest_url  = rest_url.rstrip("/")
-        self._l2_auth   = l2_auth   # None => requests go out unauthenticated (will 401 for real trading)
-        self._flicker   = flickering_filter or FlickeringFilter(
+        self._session = http_session
+        self._signer = signer
+        self._risk = risk_profile
+        self._rest_url = rest_url.rstrip("/")
+        self._l2_auth = (
+            l2_auth  # None => requests go out unauthenticated (will 401 for real trading)
+        )
+        self._flicker = flickering_filter or FlickeringFilter(
             window_ms=risk_profile.flickering_window_ms,
             cancel_threshold=risk_profile.flickering_cancel_threshold,
             freeze_ms=risk_profile.toxic_flow_pause_ms,
         )
 
         # Live orders indexed by (market_id, side)
-        self._live: Dict[Tuple[str, str], ManagedOrder] = {}
+        self._live: dict[tuple[str, str], ManagedOrder] = {}
         # All orders (for fill tracking)
-        self._all: Dict[str, ManagedOrder] = {}
+        self._all: dict[str, ManagedOrder] = {}
 
         self._log = logger.bind(component="order_manager")
 
@@ -93,7 +106,7 @@ class OrderManager:
 
         # Process each side
         for side_str, quote_price in [
-            ("BUY",  fv.bid_quote),
+            ("BUY", fv.bid_quote),
             ("SELL", fv.ask_quote),
         ]:
             # Self-trade prevention: don't let our own bid cross our own
@@ -102,9 +115,8 @@ class OrderManager:
             opposite = "SELL" if side_str == "BUY" else "BUY"
             opp_order = self._live.get((market_id, opposite))
             if opp_order and opp_order.status == OrderStatus.OPEN:
-                crosses = (
-                    (side_str == "BUY"  and quote_price >= opp_order.price) or
-                    (side_str == "SELL" and quote_price <= opp_order.price)
+                crosses = (side_str == "BUY" and quote_price >= opp_order.price) or (
+                    side_str == "SELL" and quote_price <= opp_order.price
                 )
                 if crosses:
                     self._log.warning(
@@ -149,20 +161,25 @@ class OrderManager:
         if live is None or live.status not in (OrderStatus.OPEN, OrderStatus.PENDING):
             # No live order , place new
             await self._place_order(
-                market_id, side_str, quote_price, yes_token_id, order_size_usd,
-                neg_risk=neg_risk, tick_size=tick_size,
+                market_id,
+                side_str,
+                quote_price,
+                yes_token_id,
+                order_size_usd,
+                neg_risk=neg_risk,
+                tick_size=tick_size,
             )
             return
 
         # Order exists , check if reprice is warranted
         age_s = time.monotonic() - live.placed_ts
         if age_s < self.MIN_REPRICE_INTERVAL_S:
-            return   # Too soon to reprice
+            return  # Too soon to reprice
 
         price_move = abs(quote_price - live.price)
-        spread     = fv.half_spread * 2
+        spread = fv.half_spread * 2
         if spread > 0 and price_move / spread < self.REPRICE_THRESHOLD_FRAC:
-            return   # Move too small to justify cancel overhead
+            return  # Move too small to justify cancel overhead
 
         # Cancel then replace
         self._log.info(
@@ -176,8 +193,13 @@ class OrderManager:
         cancelled = await self._cancel_order(live)
         if cancelled:
             await self._place_order(
-                market_id, side_str, quote_price, yes_token_id, order_size_usd,
-                neg_risk=neg_risk, tick_size=tick_size,
+                market_id,
+                side_str,
+                quote_price,
+                yes_token_id,
+                order_size_usd,
+                neg_risk=neg_risk,
+                tick_size=tick_size,
             )
 
     # Order operations
@@ -196,7 +218,7 @@ class OrderManager:
         size_usd: float,
         neg_risk: bool = False,
         tick_size: float = 0.01,
-    ) -> Optional[ManagedOrder]:
+    ) -> ManagedOrder | None:
         """Build, sign, and submit a post-only limit order."""
         price = round_to_tick(price, tick_size)
 
@@ -215,7 +237,8 @@ class OrderManager:
 
         try:
             signed: SignedOrder = self._signer.sign_order(params)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- signing failure of any
+            # kind means don't place this order, logged, safe to skip
             self._log.error("sign_failed", error=str(exc))
             return None
 
@@ -232,7 +255,8 @@ class OrderManager:
         headers = self._auth_headers("POST", "/order", body_str)
         try:
             async with self._session.post(
-                url, data=body_str,
+                url,
+                data=body_str,
                 headers={**headers, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=3.0),
             ) as resp:
@@ -252,7 +276,7 @@ class OrderManager:
                     )
                     return None
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._log.error("order_timeout", market_id=market_id, side=side_str)
             return None
         except aiohttp.ClientError as exc:
@@ -285,7 +309,7 @@ class OrderManager:
         return order
 
     @staticmethod
-    def _resolve_placed_status(body: dict, n_contracts: float) -> Tuple[OrderStatus, float]:
+    def _resolve_placed_status(body: dict, n_contracts: float) -> tuple[OrderStatus, float]:
         """
         The POST /order response carries a `status` field: "live" (resting,
         our order made it onto the book), "matched" (filled at placement),
@@ -322,15 +346,14 @@ class OrderManager:
         headers = self._auth_headers("DELETE", "/order", body_str)
         try:
             async with self._session.delete(
-                url, data=body_str,
+                url,
+                data=body_str,
                 headers={**headers, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=2.0),
             ) as resp:
                 if resp.status in (200, 204):
                     order.status = OrderStatus.CANCELLED
-                    self._flicker.record_cancel(
-                        order.market_id, order.side.value, time.monotonic()
-                    )
+                    self._flicker.record_cancel(order.market_id, order.side.value, time.monotonic())
                     del self._live[(order.market_id, order.side.value)]
                     self._log.info(
                         "order_cancelled",
@@ -349,14 +372,15 @@ class OrderManager:
                     )
                     return False
 
-        except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        except (TimeoutError, aiohttp.ClientError) as exc:
             self._log.error("cancel_error", error=str(exc), order_id=order.order_id)
             return False
 
     async def _cancel_all(self, market_id: str, reason: str = "") -> None:
         """Cancel all live orders for a market."""
         to_cancel = [
-            order for (mid, _), order in self._live.items()
+            order
+            for (mid, _), order in self._live.items()
             if mid == market_id and order.status in (OrderStatus.OPEN, OrderStatus.PENDING)
         ]
         if to_cancel:
@@ -379,13 +403,13 @@ class OrderManager:
             await self._cancel_order(self._live[key])
 
     # Fill handling
-    def mark_filled(self, order_id: str, fill_size: float) -> Optional[ManagedOrder]:
+    def mark_filled(self, order_id: str, fill_size: float) -> ManagedOrder | None:
         """Called when the user-stream reports a fill."""
         order = self._all.get(order_id)
         if order is None:
             return None
-        order.filled_size    += fill_size
-        order.last_update_ts  = time.monotonic()
+        order.filled_size += fill_size
+        order.last_update_ts = time.monotonic()
         if order.filled_size >= order.size * 0.999:
             order.status = OrderStatus.FILLED
             key = (order.market_id, order.side.value)
@@ -400,8 +424,8 @@ class OrderManager:
             order.status = OrderStatus.OPEN
 
     # Introspection
-    def get_live_quotes(self, market_id: str) -> Dict[str, Optional[ManagedOrder]]:
+    def get_live_quotes(self, market_id: str) -> dict[str, ManagedOrder | None]:
         return {
-            "BUY":  self._live.get((market_id, "BUY")),
+            "BUY": self._live.get((market_id, "BUY")),
             "SELL": self._live.get((market_id, "SELL")),
         }

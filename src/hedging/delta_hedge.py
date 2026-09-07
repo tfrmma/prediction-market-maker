@@ -18,17 +18,16 @@ We only hedge when |corr(dP_pm, dS_crypto)| clears a minimum threshold
 over the recent window. If the prediction market is moving on news/
 fundamentals rather than the underlying, hedging just adds noise.
 """
+
 from __future__ import annotations
 
-import asyncio
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Deque, Dict, Optional, Tuple
+from dataclasses import dataclass
 
-import numpy as np
 import aiohttp
+import numpy as np
 import structlog
 
 from config.settings import HedgeProfile
@@ -41,22 +40,23 @@ logger = structlog.get_logger(__name__)
 @dataclass
 class HedgeState:
     market_id: str
-    gross_hedge_usd: float    # current net hedge position in USD
-    last_hedge_ts: float      = 0.0
-    last_delta: float         = 0.0
-    last_correlation: float   = 0.0
-    total_hedge_trades: int   = 0
+    gross_hedge_usd: float  # current net hedge position in USD
+    last_hedge_ts: float = 0.0
+    last_delta: float = 0.0
+    last_correlation: float = 0.0
+    total_hedge_trades: int = 0
 
 
 @dataclass
 class HedgeInstruction:
     """Output of the hedging engine to the execution layer."""
+
     market_id: str
-    side: str           # "BUY" (close short hedge) or "SELL" (open short hedge)
+    side: str  # "BUY" (close short hedge) or "SELL" (open short hedge)
     size_contracts: float
-    symbol: str         # e.g. "BTC-PERP"
-    is_reduce: bool     = False
-    reason: str         = ""
+    symbol: str  # e.g. "BTC-PERP"
+    is_reduce: bool = False
+    reason: str = ""
 
 
 # Correlation Tracker
@@ -68,8 +68,8 @@ class CorrelationTracker:
 
     def __init__(self, window_s: int = 300):
         self._window_s = window_s
-        self._pm_ret:   Deque[Tuple[float, float]] = deque()  # (ts, Δp)
-        self._cex_ret:  Deque[Tuple[float, float]] = deque()  # (ts, Δs)
+        self._pm_ret: deque[tuple[float, float]] = deque()  # (ts, Δp)
+        self._cex_ret: deque[tuple[float, float]] = deque()  # (ts, Δs)
 
     def add_pm_return(self, ts: float, delta_p: float) -> None:
         self._pm_ret.append((ts, delta_p))
@@ -88,16 +88,16 @@ class CorrelationTracker:
             return 0.0
 
         # Align by closest timestamp (simple nearest-neighbor)
-        pm_ts  = np.array([x[0] for x in self._pm_ret])
+        pm_ts = np.array([x[0] for x in self._pm_ret])
         pm_val = np.array([x[1] for x in self._pm_ret])
-        cx_ts  = np.array([x[0] for x in self._cex_ret])
+        cx_ts = np.array([x[0] for x in self._cex_ret])
         cx_val = np.array([x[1] for x in self._cex_ret])
 
         # Find overlapping time range
         t_start = max(pm_ts[0], cx_ts[0])
-        t_end   = min(pm_ts[-1], cx_ts[-1])
+        t_end = min(pm_ts[-1], cx_ts[-1])
 
-        if t_end - t_start < 30:   # need at least 30s of overlap
+        if t_end - t_start < 30:  # need at least 30s of overlap
             return 0.0
 
         # Resample to common 5-second grid
@@ -110,7 +110,7 @@ class CorrelationTracker:
 
         return float(np.corrcoef(pm_interp, cx_interp)[0, 1])
 
-    def _evict(self, q: Deque, now: float) -> None:
+    def _evict(self, q: deque, now: float) -> None:
         cutoff = now - self._window_s
         while q and q[0][0] < cutoff:
             q.popleft()
@@ -130,33 +130,33 @@ class BinaryDeltaCalc:
 
     @staticmethod
     def bs_digital_delta(
-        S: float,      # current underlying price (e.g. BTC = 95000)
-        K: float,      # strike / threshold (e.g. 100000)
-        T_t: float,    # time to resolution in years
+        S: float,  # current underlying price (e.g. BTC = 95000)
+        K: float,  # strike / threshold (e.g. 100000)
+        T_t: float,  # time to resolution in years
         sigma: float,  # annualized vol of underlying
         r: float = 0.0,
     ) -> float:
         """
         Delta of a cash-or-nothing CALL digital option.
         Returns ∂C/∂S where C ∈ [0,1].
-        
+
         Δ = φ(d₂) / (S·σ·√(T-t))
-        
+
         This is positive: higher S → higher P(YES for >K contract).
         """
         if T_t <= 0 or sigma <= 0 or S <= 0 or K <= 0:
             return 0.0
 
         sqrt_Tt = math.sqrt(T_t)
-        d2 = (math.log(S / K) + (r - 0.5 * sigma ** 2) * T_t) / (sigma * sqrt_Tt)
+        d2 = (math.log(S / K) + (r - 0.5 * sigma**2) * T_t) / (sigma * sqrt_Tt)
 
         # Standard normal PDF
-        phi_d2 = math.exp(-0.5 * d2 ** 2) / math.sqrt(2 * math.pi)
+        phi_d2 = math.exp(-0.5 * d2**2) / math.sqrt(2 * math.pi)
 
         delta = phi_d2 / (S * sigma * sqrt_Tt)
 
         # Clamp to reasonable bounds
-        return min(max(delta, 0.0), 0.1)   # max Δ per $1 move in S
+        return min(max(delta, 0.0), 0.1)  # max Δ per $1 move in S
 
     @staticmethod
     def empirical_delta(
@@ -202,23 +202,23 @@ class HedgeEngine:
         profile: HedgeProfile,
         hl_url: str,
         signer: HyperliquidSigner,
-        asset_index_fn,      # Callable[[str], Optional[int]], usually HyperliquidPriceFeed.get_asset_index
+        asset_index_fn,  # Callable[[str], Optional[int]], usually HyperliquidPriceFeed.get_asset_index
         sz_decimals_fn=None,  # Callable[[str], int], defaults to 3 dp if not given
     ):
-        self._profile    = profile
-        self._hl_url     = hl_url.rstrip("/")
-        self._signer     = signer
+        self._profile = profile
+        self._hl_url = hl_url.rstrip("/")
+        self._signer = signer
         self._asset_index_fn = asset_index_fn
         self._sz_decimals_fn = sz_decimals_fn or (lambda coin: 3)
 
-        self._corr_trackers: Dict[str, CorrelationTracker] = {}
-        self._states: Dict[str, HedgeState] = {}
+        self._corr_trackers: dict[str, CorrelationTracker] = {}
+        self._states: dict[str, HedgeState] = {}
         self._delta_calc = BinaryDeltaCalc()
         self._log = logger.bind(component="hedge_engine")
 
     def register_market(self, market_id: str) -> None:
         if market_id not in self._states:
-            self._states[market_id]       = HedgeState(market_id=market_id, gross_hedge_usd=0.0)
+            self._states[market_id] = HedgeState(market_id=market_id, gross_hedge_usd=0.0)
             self._corr_trackers[market_id] = CorrelationTracker(
                 window_s=self._profile.correlation_window
             )
@@ -236,14 +236,14 @@ class HedgeEngine:
     async def compute_and_hedge(
         self,
         market_id: str,
-        inventory_q: float,    # net YES contracts (positive = long)
-        p_mid: float,          # current PM mid probability
-        S_perp: float,         # current perp price (e.g. BTC in USD)
-        K_strike: float,       # contract threshold (e.g. 100_000 for BTC-100K)
-        sigma_perp: float,     # annualized vol estimate for perp
-        T_res_s: float,        # seconds to resolution
+        inventory_q: float,  # net YES contracts (positive = long)
+        p_mid: float,  # current PM mid probability
+        S_perp: float,  # current perp price (e.g. BTC in USD)
+        K_strike: float,  # contract threshold (e.g. 100_000 for BTC-100K)
+        sigma_perp: float,  # annualized vol estimate for perp
+        T_res_s: float,  # seconds to resolution
         perp_symbol: str = "BTC-PERP",
-    ) -> Optional[HedgeInstruction]:
+    ) -> HedgeInstruction | None:
         """
         Main entry point. Returns HedgeInstruction if action needed, else None.
         """
@@ -285,10 +285,12 @@ class HedgeEngine:
         # If inventory_q > 0 (long YES): we want short perp.
         # If inventory_q < 0 (short YES): we want long perp.
 
-        exposure_usd   = abs(inventory_q) * p_mid  # USD equivalent of PM position
-        delta_usd      = exposure_usd * delta * (K_strike / S_perp)
-        target_hedge_usd = delta_usd * self._profile.hedge_size_multiplier * (
-            -1 if inventory_q > 0 else 1   # short perp to hedge long YES
+        exposure_usd = abs(inventory_q) * p_mid  # USD equivalent of PM position
+        delta_usd = exposure_usd * delta * (K_strike / S_perp)
+        target_hedge_usd = (
+            delta_usd
+            * self._profile.hedge_size_multiplier
+            * (-1 if inventory_q > 0 else 1)  # short perp to hedge long YES
         )
 
         # How much do we need to move?
@@ -307,8 +309,8 @@ class HedgeEngine:
             side=side,
             size_contracts=round(size_contracts, 6),
             symbol=perp_symbol,
-            is_reduce=(side == "BUY" and current_hedge_usd < 0) or
-                       (side == "SELL" and current_hedge_usd > 0),
+            is_reduce=(side == "BUY" and current_hedge_usd < 0)
+            or (side == "SELL" and current_hedge_usd > 0),
             reason=f"delta={round(delta,5)} rho={round(rho,3)}",
         )
 
@@ -325,7 +327,7 @@ class HedgeEngine:
         return instr
 
     # Hyperliquid execution
-    def _crossing_slippage(self, sigma_perp: Optional[float]) -> float:
+    def _crossing_slippage(self, sigma_perp: float | None) -> float:
         """
         IOC crossing buffer as a fraction of price, scaled by how far
         the perp could realistically move in the time it takes the
@@ -352,7 +354,7 @@ class HedgeEngine:
         session: aiohttp.ClientSession,
         instr: HedgeInstruction,
         S_perp: float,
-        sigma_perp: Optional[float] = None,
+        sigma_perp: float | None = None,
     ) -> bool:
         """Submit an IOC order to Hyperliquid to move the hedge toward target."""
         coin = instr.symbol.removesuffix("-PERP")
@@ -372,14 +374,16 @@ class HedgeEngine:
 
         order_action = {
             "type": "order",
-            "orders": [{
-                "a": asset_idx,
-                "b": is_buy,
-                "p": str(limit_price),
-                "s": str(size),
-                "r": instr.is_reduce,
-                "t": {"limit": {"tif": "Ioc"}},
-            }],
+            "orders": [
+                {
+                    "a": asset_idx,
+                    "b": is_buy,
+                    "p": str(limit_price),
+                    "s": str(size),
+                    "r": instr.is_reduce,
+                    "t": {"limit": {"tif": "Ioc"}},
+                }
+            ],
             "grouping": "na",
         }
 
@@ -417,7 +421,7 @@ class HedgeEngine:
                     )
                     return False
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._log.error(
                 "hedge_timeout_exceeded",
                 limit_ms=self._profile.max_hedge_latency_ms,

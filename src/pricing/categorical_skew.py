@@ -25,17 +25,20 @@ automatically, same invariant the softmax layer keeps for p_fair.
 Checked this holds exactly for N=2, where it reduces to fair_value.py's
 plain binary formula with inventory_q = q_A - q_B, see test_core.py.
 """
+
 from __future__ import annotations
 
 import math
 import time
 from dataclasses import dataclass
-from typing import Dict
 
 import numpy as np
 import structlog
 
-from src.pricing.categorical_fair_value import CategoricalFairValueResult, CategoricalASParams
+from src.pricing.categorical_fair_value import (
+    CategoricalASParams,
+    CategoricalFairValueResult,
+)
 from src.pricing.covariance import CategoricalCovarianceEstimator
 
 logger = structlog.get_logger(__name__)
@@ -46,12 +49,12 @@ class CategoricalQuoteResult:
     event_id: str
     ts: float
 
-    p_reservation: Dict[str, float]     # p_fair + inventory_skew, sums to 1
-    inventory_skew: Dict[str, float]    # sums to 0 across the basket
-    marginal_variance: Dict[str, float] # Sigma_ii per outcome, diagnostic
-    half_spread: Dict[str, float]
-    bid_quote: Dict[str, float]
-    ask_quote: Dict[str, float]
+    p_reservation: dict[str, float]  # p_fair + inventory_skew, sums to 1
+    inventory_skew: dict[str, float]  # sums to 0 across the basket
+    marginal_variance: dict[str, float]  # Sigma_ii per outcome, diagnostic
+    half_spread: dict[str, float]
+    bid_quote: dict[str, float]
+    ask_quote: dict[str, float]
 
     should_quote: bool
 
@@ -66,7 +69,7 @@ class CategoricalSkewEngine:
     def compute(
         self,
         fv_result: CategoricalFairValueResult,
-        inventory_q: Dict[str, float],   # per-outcome signed contracts, missing = 0
+        inventory_q: dict[str, float],  # per-outcome signed contracts, missing = 0
         covariance_estimator: CategoricalCovarianceEstimator,
         params: CategoricalASParams,
         ttres_s: float,
@@ -76,7 +79,7 @@ class CategoricalSkewEngine:
         non_ref_ids = [oid for oid in outcome_ids if oid != ref]
         ttres_years = max(0.0, ttres_s) / self.SECONDS_PER_YEAR
 
-        sigma = covariance_estimator.covariance(fv_result.p_fair)   # (N-1)x(N-1)
+        sigma = covariance_estimator.covariance(fv_result.p_fair)  # (N-1)x(N-1)
 
         q_ref = inventory_q.get(ref, 0.0)
         q_tilde = np.array([inventory_q.get(oid, 0.0) - q_ref for oid in non_ref_ids])
@@ -85,7 +88,7 @@ class CategoricalSkewEngine:
         skew_vec = np.clip(skew_vec, -params.max_skew, params.max_skew)
 
         inv_skew = {oid: float(skew_vec[i]) for i, oid in enumerate(non_ref_ids)}
-        inv_skew[ref] = -sum(inv_skew.values())   # Sigma's rows sum to zero, see module docstring
+        inv_skew[ref] = -sum(inv_skew.values())  # Sigma's rows sum to zero, see module docstring
 
         marginal_var = {non_ref_ids[i]: float(sigma[i, i]) for i in range(len(non_ref_ids))}
         # Reference's own marginal variance isn't in the reduced matrix, fall back
@@ -93,10 +96,10 @@ class CategoricalSkewEngine:
         p_ref = fv_result.p_fair[ref]
         marginal_var[ref] = p_ref * (1.0 - p_ref)
 
-        p_reservation: Dict[str, float] = {}
-        half_spread: Dict[str, float] = {}
-        bid_quote: Dict[str, float] = {}
-        ask_quote: Dict[str, float] = {}
+        p_reservation: dict[str, float] = {}
+        half_spread: dict[str, float] = {}
+        bid_quote: dict[str, float] = {}
+        ask_quote: dict[str, float] = {}
 
         for oid in outcome_ids:
             r = np.clip(fv_result.p_fair[oid] + inv_skew[oid], 1e-4, 1.0 - 1e-4)

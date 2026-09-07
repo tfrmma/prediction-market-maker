@@ -23,6 +23,7 @@ on top of it rather than replacing it:
     abs(net_delta_usd) across every other market sharing the same
     underlying_symbol), and it eats into the same risk budget.
 """
+
 from __future__ import annotations
 
 from config.settings import RiskProfile
@@ -52,7 +53,7 @@ def compute_order_size_usd(
     # dampen size in choppy markets, floor sigma so a quiet/no-data market
     # doesn't get a division-by-near-zero size explosion
     vol_factor = 1.0 / max(sigma, 0.02)
-    vol_factor = min(vol_factor, 2.0)   # cap the other direction too
+    vol_factor = min(vol_factor, 2.0)  # cap the other direction too
 
     size = risk_profile.base_order_size_usd * edge_factor * vol_factor
 
@@ -61,7 +62,7 @@ def compute_order_size_usd(
 
     # fractional-Kelly cap: f* = edge / variance, haircut to kelly_fraction_cap
     edge_frac = edge_bps / 10_000
-    kelly_f = min(edge_frac / max(sigma ** 2, 1e-4), risk_profile.kelly_fraction_cap)
+    kelly_f = min(edge_frac / max(sigma**2, 1e-4), risk_profile.kelly_fraction_cap)
     kelly_budget = kelly_f * free_collateral_usd
 
     # correlated exposure eats into the same budget as free collateral,
@@ -69,10 +70,13 @@ def compute_order_size_usd(
     # room for a new order regardless of how attractive this one quote looks
     correlation_room = max(0.0, risk_profile.max_correlated_exposure_usd - correlated_exposure_usd)
 
-    return max(0.0, min(
-        size,
-        risk_budget,
-        kelly_budget,
-        correlation_room,
-        risk_profile.max_order_size_usd,
-    ))
+    return max(
+        0.0,
+        min(
+            size,
+            risk_budget,
+            kelly_budget,
+            correlation_room,
+            risk_profile.max_order_size_usd,
+        ),
+    )

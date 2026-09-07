@@ -14,6 +14,7 @@ there's an arb sitting there). Every update emits a MarketState snapshot.
 Kalshi only ever gives us bids on both legs (see kalshi_feed.py), so the
 "other side" of each book is always derived, never read off the wire.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -21,23 +22,22 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import structlog
 
+from src.data.kalshi_feed import (
+    KalshiBookDelta,
+    KalshiBookSnapshot,
+    KalshiLevel,
+    KalshiTicker,
+    KalshiTrade,
+)
 from src.data.polymarket_feed import (
     PolyBookSnapshot,
     PolyPriceDelta,
     PolyTrade,
     PriceLevel,
-)
-from src.data.kalshi_feed import (
-    KalshiBookSnapshot,
-    KalshiBookDelta,
-    KalshiTrade,
-    KalshiLevel,
-    KalshiTicker,
 )
 
 # NB: Kalshi's no_book bids never populate an ask side, that's always
@@ -49,13 +49,13 @@ logger = structlog.get_logger(__name__)
 # Output types
 class BookSource(str, Enum):
     POLYMARKET = "polymarket"
-    KALSHI     = "kalshi"
+    KALSHI = "kalshi"
 
 
 @dataclass(slots=True)
 class DepthLevel:
-    price: float   # probability [0, 1]
-    size: float    # USD notional equivalent
+    price: float  # probability [0, 1]
+    size: float  # USD notional equivalent
 
 
 @dataclass
@@ -65,47 +65,48 @@ class MarketState:
     Emitted by UnifiedBook after every update.
     Consumed by: pricing layer, risk engine, hedging module.
     """
-    market_id: str         # condition_id (Poly) or ticker (Kalshi)
+
+    market_id: str  # condition_id (Poly) or ticker (Kalshi)
     source: BookSource
-    ts: float              # monotonic
+    ts: float  # monotonic
 
     # Synthetic probability
-    p_mid: float           # best estimate of true probability [0, 1]
-    p_bid: float           # best bid (YES side)  , highest willing buyer
-    p_ask: float           # best ask (YES side)  , lowest willing seller
-    spread: float          # p_ask - p_bid
-    
+    p_mid: float  # best estimate of true probability [0, 1]
+    p_bid: float  # best bid (YES side)  , highest willing buyer
+    p_ask: float  # best ask (YES side)  , lowest willing seller
+    spread: float  # p_ask - p_bid
+
     # From NO side (only Polymarket)
-    p_bid_no: Optional[float] = None   # best bid on NO token
-    p_ask_no: Optional[float] = None   # best ask on NO token
-    
+    p_bid_no: float | None = None  # best bid on NO token
+    p_ask_no: float | None = None  # best ask on NO token
+
     # Arb signal (Poly only): > 0 means risk-free profit exists
-    arb_gap: float = 0.0   # Bid_YES + Bid_NO - 1  (should be ≤ 0 in efficient market)
+    arb_gap: float = 0.0  # Bid_YES + Bid_NO - 1  (should be ≤ 0 in efficient market)
 
     # Order book depth
-    bids: List[DepthLevel] = field(default_factory=list)   # top-5 YES bids
-    asks: List[DepthLevel] = field(default_factory=list)   # top-5 YES asks
+    bids: list[DepthLevel] = field(default_factory=list)  # top-5 YES bids
+    asks: list[DepthLevel] = field(default_factory=list)  # top-5 YES asks
 
     # Flow metrics
-    ofi: float = 0.0          # Order Flow Imbalance (positive = buy pressure)
-    cvd: float = 0.0          # Cumulative Volume Delta (rolling window)
-    
+    ofi: float = 0.0  # Order Flow Imbalance (positive = buy pressure)
+    cvd: float = 0.0  # Cumulative Volume Delta (rolling window)
+
     # Volatility proxy
-    realized_vol_1m: float = 0.0    # σ of mid-price changes over 1-min window
-    
+    realized_vol_1m: float = 0.0  # σ of mid-price changes over 1-min window
+
     # Liquidity metrics
-    bid_depth_usd: float = 0.0     # total bid liquidity in top 5 levels
-    ask_depth_usd: float = 0.0     # total ask liquidity in top 5 levels
-    imbalance: float = 0.0         # (bid_depth - ask_depth) / (bid_depth + ask_depth)
+    bid_depth_usd: float = 0.0  # total bid liquidity in top 5 levels
+    ask_depth_usd: float = 0.0  # total ask liquidity in top 5 levels
+    imbalance: float = 0.0  # (bid_depth - ask_depth) / (bid_depth + ask_depth)
 
     # Time to resolution
-    resolution_ts: int = 0         # unix timestamp
+    resolution_ts: int = 0  # unix timestamp
     time_to_resolution_s: float = 0.0
 
     # Exchange timestamps
     book_ts_ms: int = 0
-    last_trade_price: Optional[float] = None
-    last_trade_size: Optional[float] = None
+    last_trade_price: float | None = None
+    last_trade_size: float | None = None
 
     def is_valid(self) -> bool:
         """Basic sanity checks before passing to pricing layer."""
@@ -113,9 +114,7 @@ class MarketState:
             return False
         if self.spread > 0.30:  # >30 cent spread → illiquid, skip
             return False
-        if self.arb_gap > 0.005:   # >0.5c arb → data inconsistency
-            return False
-        return True
+        return self.arb_gap <= 0.005  # >0.5c arb → data inconsistency
 
 
 # L2 Book: mutable in-memory representation
@@ -125,19 +124,19 @@ class L2Book:
     Prices stored as floats in [0, 1].
     """
 
-    MAX_DEPTH = 20   # levels to retain
+    MAX_DEPTH = 20  # levels to retain
 
     def __init__(self, label: str):
         self._label = label
         # price → size
-        self._bids: Dict[float, float] = {}
-        self._asks: Dict[float, float] = {}
+        self._bids: dict[float, float] = {}
+        self._asks: dict[float, float] = {}
         self._ts_ms: int = 0
 
     def apply_snapshot(
         self,
-        bids: List[PriceLevel | KalshiLevel],
-        asks: List[PriceLevel | KalshiLevel],
+        bids: list[PriceLevel | KalshiLevel],
+        asks: list[PriceLevel | KalshiLevel],
         ts_ms: int,
     ) -> None:
         self._bids = {lvl.price: lvl.size for lvl in bids if lvl.size > 0}
@@ -147,7 +146,7 @@ class L2Book:
 
     def apply_delta(
         self,
-        side: str,    # "BUY"/"bid"/"buy" → bids
+        side: str,  # "BUY"/"bid"/"buy" → bids
         price: float,
         size: float,  # 0 = remove
         ts_ms: int,
@@ -164,19 +163,19 @@ class L2Book:
         """Current resting size at a specific bid price level, or 0."""
         return self._bids.get(price, 0.0)
 
-    def best_bid(self) -> Optional[Tuple[float, float]]:
+    def best_bid(self) -> tuple[float, float] | None:
         if not self._bids:
             return None
         p = max(self._bids)
         return (p, self._bids[p])
 
-    def best_ask(self) -> Optional[Tuple[float, float]]:
+    def best_ask(self) -> tuple[float, float] | None:
         if not self._asks:
             return None
         p = min(self._asks)
         return (p, self._asks[p])
 
-    def top_levels(self, n: int = 5) -> Tuple[List[DepthLevel], List[DepthLevel]]:
+    def top_levels(self, n: int = 5) -> tuple[list[DepthLevel], list[DepthLevel]]:
         bids = sorted(self._bids.items(), reverse=True)[:n]
         asks = sorted(self._asks.items())[:n]
         return (
@@ -184,7 +183,7 @@ class L2Book:
             [DepthLevel(p, s) for p, s in asks],
         )
 
-    def depth_usd(self, n: int = 5) -> Tuple[float, float]:
+    def depth_usd(self, n: int = 5) -> tuple[float, float]:
         bids, asks = self.top_levels(n)
         # In binary markets, 1 contract = $1 notional at payout
         # USD value at mid-point: approximate each level as size * price
@@ -196,11 +195,11 @@ class L2Book:
         """Keep only top MAX_DEPTH levels."""
         if len(self._bids) > self.MAX_DEPTH:
             sorted_bids = sorted(self._bids, reverse=True)
-            for p in sorted_bids[self.MAX_DEPTH:]:
+            for p in sorted_bids[self.MAX_DEPTH :]:
                 del self._bids[p]
         if len(self._asks) > self.MAX_DEPTH:
             sorted_asks = sorted(self._asks)
-            for p in sorted_asks[self.MAX_DEPTH:]:
+            for p in sorted_asks[self.MAX_DEPTH :]:
                 del self._asks[p]
 
     @property
@@ -218,6 +217,7 @@ class OFIState:
     where changes triggered by aggressive orders carry sign.
     Ref: Cont, Kukanov, Stoikov (2014)
     """
+
     prev_bid: float = 0.0
     prev_ask: float = 0.0
 
@@ -235,11 +235,12 @@ class CVDAccumulator:
     Cumulative Volume Delta over a rolling time window.
     Taker buys increment; taker sells decrement.
     """
-    WINDOW_S: float = 300.0   # 5-min rolling
+
+    WINDOW_S: float = 300.0  # 5-min rolling
 
     def __init__(self):
         # deque of (timestamp, signed_volume)
-        self._trades: Deque[Tuple[float, float]] = deque()
+        self._trades: deque[tuple[float, float]] = deque()
 
     def add_trade(self, ts: float, price: float, size: float, taker_side: str) -> None:
         sign = 1.0 if taker_side.upper() in ("BUY", "YES") else -1.0
@@ -257,10 +258,11 @@ class CVDAccumulator:
 
 class MidHistory:
     """Tracks recent mid-prices for realized volatility."""
+
     WINDOW_S: float = 60.0
 
     def __init__(self):
-        self._mids: Deque[Tuple[float, float]] = deque()
+        self._mids: deque[tuple[float, float]] = deque()
 
     def add(self, ts: float, mid: float) -> None:
         self._mids.append((ts, mid))
@@ -283,7 +285,7 @@ class MidHistory:
 class UnifiedBook:
     """
     Manages the combined YES/NO probability surface for one market.
-    
+
     Call process(event) with any feed event.
     After each update, returns a MarketState or None if not yet ready.
     """
@@ -295,21 +297,21 @@ class UnifiedBook:
         resolution_ts: int = 0,
     ):
         self._market_id = market_id
-        self._source    = source
-        self._res_ts    = resolution_ts
+        self._source = source
+        self._res_ts = resolution_ts
 
         # Books
-        self._yes_book  = L2Book(f"{market_id}:YES")
-        self._no_book   = L2Book(f"{market_id}:NO")   # Poly only
+        self._yes_book = L2Book(f"{market_id}:YES")
+        self._no_book = L2Book(f"{market_id}:NO")  # Poly only
 
         # Flow state
-        self._ofi  = OFIState()
-        self._cvd  = CVDAccumulator()
+        self._ofi = OFIState()
+        self._cvd = CVDAccumulator()
         self._mids = MidHistory()
 
         # Flags
         self._yes_initialized = False
-        self._no_initialized  = False
+        self._no_initialized = False
         # Kalshi ticks may report only a "yes"-key trade/ticker event even
         # before any book snapshot has arrived; those alone don't count as
         # "initialized" , we require the book leg itself to have been seen.
@@ -317,7 +319,7 @@ class UnifiedBook:
         self._log = logger.bind(market_id=market_id, source=source.value)
 
     # Public entry point
-    def process(self, event) -> Optional[MarketState]:
+    def process(self, event) -> MarketState | None:
         """
         Dispatch any feed event. Returns updated MarketState or None.
         """
@@ -336,7 +338,7 @@ class UnifiedBook:
         return None
 
     # Polymarket handlers
-    def _handle_poly_snapshot(self, ev: PolyBookSnapshot) -> Optional[MarketState]:
+    def _handle_poly_snapshot(self, ev: PolyBookSnapshot) -> MarketState | None:
         book = self._yes_book if ev.is_yes_token else self._no_book
         book.apply_snapshot(ev.bids, ev.asks, ev.timestamp_ms)
 
@@ -347,7 +349,7 @@ class UnifiedBook:
 
         return self._build_state(ev.recv_ts, ev.timestamp_ms)
 
-    def _handle_poly_delta(self, ev: PolyPriceDelta) -> Optional[MarketState]:
+    def _handle_poly_delta(self, ev: PolyPriceDelta) -> MarketState | None:
         book = self._yes_book if ev.is_yes_token else self._no_book
         book.apply_delta(
             side="BUY" if ev.side in ("BUY", "bid") else "SELL",
@@ -357,14 +359,17 @@ class UnifiedBook:
         )
         return self._build_state(ev.recv_ts, ev.timestamp_ms)
 
-    def _handle_poly_trade(self, ev: PolyTrade) -> Optional[MarketState]:
-        side = "YES" if ev.is_yes_token else "NO"
+    def _handle_poly_trade(self, ev: PolyTrade) -> MarketState | None:
         # Taker buys YES = bullish signal
-        taker_direction = ev.side   # already "BUY" or "SELL"
-        effective_side  = "BUY" if (
-            (ev.is_yes_token and taker_direction == "BUY") or
-            (not ev.is_yes_token and taker_direction == "SELL")
-        ) else "SELL"
+        taker_direction = ev.side  # already "BUY" or "SELL"
+        effective_side = (
+            "BUY"
+            if (
+                (ev.is_yes_token and taker_direction == "BUY")
+                or (not ev.is_yes_token and taker_direction == "SELL")
+            )
+            else "SELL"
+        )
 
         self._cvd.add_trade(
             ts=time.monotonic(),
@@ -375,17 +380,17 @@ class UnifiedBook:
         return self._build_state(ev.recv_ts, ev.timestamp_ms)
 
     # Kalshi handlers
-    def _handle_kalshi_snapshot(self, ev: KalshiBookSnapshot) -> Optional[MarketState]:
+    def _handle_kalshi_snapshot(self, ev: KalshiBookSnapshot) -> MarketState | None:
         """Store YES bids and NO bids separately, asks get derived in _build_state."""
         yes_bids = [PriceLevel(price=lvl.price, size=lvl.size) for lvl in ev.yes_bids]
-        no_bids  = [PriceLevel(price=lvl.price, size=lvl.size) for lvl in ev.no_bids]
+        no_bids = [PriceLevel(price=lvl.price, size=lvl.size) for lvl in ev.no_bids]
         self._yes_book.apply_snapshot(yes_bids, [], ev.timestamp_ms)
         self._no_book.apply_snapshot(no_bids, [], ev.timestamp_ms)
         self._yes_initialized = True
-        self._no_initialized  = True
+        self._no_initialized = True
         return self._build_state(ev.recv_ts, ev.timestamp_ms)
 
-    def _handle_kalshi_delta(self, ev: KalshiBookDelta) -> Optional[MarketState]:
+    def _handle_kalshi_delta(self, ev: KalshiBookDelta) -> MarketState | None:
         """delta is a signed size change against the existing level, not an absolute value."""
         book = self._yes_book if ev.side == "yes" else self._no_book
         existing = book.size_at_bid(ev.price)
@@ -397,7 +402,7 @@ class UnifiedBook:
             return None
         return self._build_state(ev.recv_ts, ev.timestamp_ms)
 
-    def _handle_kalshi_ticker_or_trade(self, ev) -> Optional[MarketState]:
+    def _handle_kalshi_ticker_or_trade(self, ev) -> MarketState | None:
         if isinstance(ev, KalshiTrade):
             self._cvd.add_trade(
                 ts=time.monotonic(),
@@ -411,14 +416,14 @@ class UnifiedBook:
 
     # State construction
     @staticmethod
-    def _complement_levels(bid_levels: List[DepthLevel]) -> List[DepthLevel]:
+    def _complement_levels(bid_levels: list[DepthLevel]) -> list[DepthLevel]:
         """Bids on the other leg -> synthetic asks on this leg (price = 1 - price)."""
         return sorted(
             (DepthLevel(price=1.0 - lvl.price, size=lvl.size) for lvl in bid_levels),
             key=lambda x: x.price,
         )
 
-    def _build_state(self, recv_ts: float, book_ts_ms: int) -> Optional[MarketState]:
+    def _build_state(self, recv_ts: float, book_ts_ms: int) -> MarketState | None:
         if not (self._yes_initialized and self._no_initialized):
             return None  # not ready yet
 
@@ -427,7 +432,7 @@ class UnifiedBook:
             return None  # empty book
         p_bid_yes = yes_bid_lvl[0]
 
-        arb_gap  = 0.0
+        arb_gap = 0.0
         p_bid_no = None
         p_ask_no = None
         p_ask_yes = None
@@ -448,7 +453,7 @@ class UnifiedBook:
 
                 # Synthetic mid: average YES-mid and (1 - NO-mid)
                 yes_mid_raw = (p_bid_yes + p_ask_yes) / 2
-                no_mid_raw  = 1.0 - (p_bid_no + p_ask_no) / 2
+                no_mid_raw = 1.0 - (p_bid_no + p_ask_no) / 2
                 p_mid = (yes_mid_raw + no_mid_raw) / 2
 
                 # Arb gap: if buyers of YES AND NO can lock profit
@@ -472,9 +477,9 @@ class UnifiedBook:
             no_bid_lvl = self._no_book.best_bid()
             if no_bid_lvl is None:
                 return None  # can't derive a YES ask without a NO bid
-            p_bid_no  = no_bid_lvl[0]
+            p_bid_no = no_bid_lvl[0]
             p_ask_yes = 1.0 - p_bid_no
-            p_ask_no  = 1.0 - p_bid_yes
+            p_ask_no = 1.0 - p_bid_yes
 
             p_mid = (p_bid_yes + p_ask_yes) / 2
             arb_gap = p_bid_yes + p_bid_no - 1.0
@@ -487,7 +492,7 @@ class UnifiedBook:
                 )
 
             yes_bids_top, _ = self._yes_book.top_levels(5)
-            no_bids_top, _  = self._no_book.top_levels(5)
+            no_bids_top, _ = self._no_book.top_levels(5)
             bids_top = yes_bids_top
             asks_top = self._complement_levels(no_bids_top)
 
@@ -542,8 +547,8 @@ class BookRegistry:
     Acts as a single dispatch point for all raw feed events.
     """
 
-    def __init__(self, state_queue: "asyncio.Queue[MarketState]"):
-        self._books: Dict[str, UnifiedBook] = {}
+    def __init__(self, state_queue: asyncio.Queue[MarketState]):
+        self._books: dict[str, UnifiedBook] = {}
         self._state_queue = state_queue
 
     def register(
@@ -566,7 +571,7 @@ class BookRegistry:
         if state is not None:
             await self._state_queue.put(state)
 
-    def _resolve_market_id(self, event) -> Optional[str]:
+    def _resolve_market_id(self, event) -> str | None:
         """Extract market identifier from any event type."""
         if hasattr(event, "condition_id"):
             return event.condition_id

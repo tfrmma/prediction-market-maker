@@ -11,13 +11,12 @@ outcome tokens you already hold. On resolution, USDC comes back at $1
 Kalshi is margin-based: margin = price * size on a BUY, (1-price) * size
 on a SELL.
 """
+
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 import structlog
 
 from config.settings import RiskProfile
@@ -29,8 +28,9 @@ logger = structlog.get_logger(__name__)
 @dataclass
 class Position:
     """Live position in one prediction market."""
+
     market_id: str
-    venue: str                   # "polymarket" | "kalshi"
+    venue: str  # "polymarket" | "kalshi"
 
     # Inventory (contracts, signed: +long YES, -short YES)
     net_qty: float = 0.0
@@ -54,15 +54,14 @@ class Position:
         Long PnL:  (mid - avg_entry) × long_qty
         Short PnL: (avg_entry - mid) × short_qty
         """
-        long_pnl  = (self.current_mid - self.avg_entry_long) * self.long_qty
+        long_pnl = (self.current_mid - self.avg_entry_long) * self.long_qty
         short_pnl = (self.avg_entry_short - self.current_mid) * self.short_qty
         return long_pnl + short_pnl
 
     @property
     def gross_exposure(self) -> float:
         """Total USD exposure (long + short collateral at current mid)."""
-        return (self.long_qty * self.current_mid +
-                self.short_qty * (1.0 - self.current_mid))
+        return self.long_qty * self.current_mid + self.short_qty * (1.0 - self.current_mid)
 
     @property
     def net_delta_usd(self) -> float:
@@ -73,11 +72,12 @@ class Position:
 @dataclass
 class CollateralAccount:
     """Tracks free vs locked collateral per venue."""
+
     venue: str
-    currency: str             # "USDC" | "USD"
-    total_balance: float      = 0.0
-    locked: float             = 0.0   # in open orders/positions
-    pending_settlement: float = 0.0   # filled but not yet settled
+    currency: str  # "USDC" | "USD"
+    total_balance: float = 0.0
+    locked: float = 0.0  # in open orders/positions
+    pending_settlement: float = 0.0  # filled but not yet settled
 
     @property
     def free(self) -> float:
@@ -93,14 +93,15 @@ class CollateralAccount:
 @dataclass
 class ExposureReport:
     """Full portfolio snapshot."""
+
     ts: float
-    positions: Dict[str, Position]
-    accounts: Dict[str, CollateralAccount]
+    positions: dict[str, Position]
+    accounts: dict[str, CollateralAccount]
     total_net_delta_usd: float
     total_gross_exposure_usd: float
     total_unrealized_pnl: float
-    concentration: Dict[str, float]     # market_id → % of gross
-    rebalance_signals: List[str]        # human-readable rebalance actions
+    concentration: dict[str, float]  # market_id → % of gross
+    rebalance_signals: list[str]  # human-readable rebalance actions
 
 
 # Fill Processor
@@ -116,7 +117,7 @@ class FillProcessor:
     @staticmethod
     def apply_fill(
         pos: Position,
-        fill_side: str,    # "BUY" | "SELL"
+        fill_side: str,  # "BUY" | "SELL"
         fill_price: float,
         fill_qty: float,
     ) -> float:
@@ -182,26 +183,26 @@ class InventoryManager:
     """
 
     # Rebalance signal thresholds
-    CONCENTRATION_WARN: float  = 0.30   # warn if one market > 30% of gross
-    CONCENTRATION_LIMIT: float = 0.50   # hard limit at 50%
-    UTILIZATION_WARN: float    = 0.80   # warn if collateral utilization > 80%
+    CONCENTRATION_WARN: float = 0.30  # warn if one market > 30% of gross
+    CONCENTRATION_LIMIT: float = 0.50  # hard limit at 50%
+    UTILIZATION_WARN: float = 0.80  # warn if collateral utilization > 80%
 
     def __init__(self, risk_profile: RiskProfile):
-        self._risk     = risk_profile
-        self._positions: Dict[str, Position] = {}
-        self._accounts:  Dict[str, CollateralAccount] = {}
-        self._realized_pnl: Dict[str, float] = {}
+        self._risk = risk_profile
+        self._positions: dict[str, Position] = {}
+        self._accounts: dict[str, CollateralAccount] = {}
+        self._realized_pnl: dict[str, float] = {}
         self._fill_proc = FillProcessor()
         self._log = logger.bind(component="inventory")
 
         # Categorical event membership, for concentration netting (see
         # _effective_exposure). Markets not in any event just fall back
         # to plain gross_exposure, unchanged from before.
-        self._event_of_market: Dict[str, str] = {}
-        self._markets_of_event: Dict[str, List[str]] = {}
+        self._event_of_market: dict[str, str] = {}
+        self._markets_of_event: dict[str, list[str]] = {}
 
     # Setup
-    def register_market(self, market_id: str, venue: str, event_id: Optional[str] = None) -> None:
+    def register_market(self, market_id: str, venue: str, event_id: str | None = None) -> None:
         if market_id not in self._positions:
             self._positions[market_id] = Position(market_id=market_id, venue=venue)
             self._realized_pnl[market_id] = 0.0
@@ -294,7 +295,7 @@ class InventoryManager:
         """
         acct = self._accounts.get(venue)
         if acct is None:
-            return True   # No tracking → allow
+            return True  # No tracking → allow
 
         if acct.free < collateral_amount:
             self._log.warning(
@@ -331,7 +332,7 @@ class InventoryManager:
         resolution_price = 1.0 if resolved_yes else 0.0
 
         # Final realized PnL
-        final_long_pnl  = (resolution_price - pos.avg_entry_long) * pos.long_qty
+        final_long_pnl = (resolution_price - pos.avg_entry_long) * pos.long_qty
         final_short_pnl = (pos.avg_entry_short - resolution_price) * pos.short_qty
         final_pnl = final_long_pnl + final_short_pnl
 
@@ -341,7 +342,7 @@ class InventoryManager:
         acct = self._accounts.get(pos.venue)
         if acct:
             acct.locked = max(0.0, acct.locked - pos.collateral_locked)
-            acct.total_balance += final_pnl   # settle to balance
+            acct.total_balance += final_pnl  # settle to balance
 
         self._log.info(
             "market_resolved",
@@ -362,7 +363,7 @@ class InventoryManager:
     def get_net_qty(self, market_id: str) -> float:
         return self._positions.get(market_id, Position("", "")).net_qty
 
-    def get_position(self, market_id: str) -> Optional[Position]:
+    def get_position(self, market_id: str) -> Position | None:
         return self._positions.get(market_id)
 
     def get_free_collateral(self, venue: str) -> float:
@@ -371,9 +372,9 @@ class InventoryManager:
 
     def generate_report(self) -> ExposureReport:
         """Full portfolio snapshot."""
-        total_net_delta   = sum(p.net_delta_usd for p in self._positions.values())
-        total_gross       = sum(p.gross_exposure for p in self._positions.values())
-        total_unrealized  = sum(p.unrealized_pnl for p in self._positions.values())
+        total_net_delta = sum(p.net_delta_usd for p in self._positions.values())
+        total_gross = sum(p.gross_exposure for p in self._positions.values())
+        total_unrealized = sum(p.unrealized_pnl for p in self._positions.values())
 
         total_effective = sum(self._effective_exposure(mid) for mid in self._positions)
         concentration = {}
@@ -414,7 +415,9 @@ class InventoryManager:
                 if pos is None:
                     continue
                 res = 1.0 if m == winner else 0.0
-                pnl += (res - pos.avg_entry_long) * pos.long_qty + (pos.avg_entry_short - res) * pos.short_qty
+                pnl += (res - pos.avg_entry_long) * pos.long_qty + (
+                    pos.avg_entry_short - res
+                ) * pos.short_qty
             worst = min(worst, pnl)
         return -worst
 
@@ -446,7 +449,9 @@ class InventoryManager:
             return pos.gross_exposure
 
         members = self._markets_of_event.get(event_id, [])
-        naive_total = sum(self._positions[m].gross_exposure for m in members if m in self._positions)
+        naive_total = sum(
+            self._positions[m].gross_exposure for m in members if m in self._positions
+        )
         if naive_total <= 0:
             return 0.0
 
@@ -479,8 +484,8 @@ class InventoryManager:
 
     def _generate_rebalance_signals(
         self,
-        concentration: Dict[str, float],
-    ) -> List[str]:
+        concentration: dict[str, float],
+    ) -> list[str]:
         signals = []
 
         for mid, conc in concentration.items():
@@ -491,9 +496,7 @@ class InventoryManager:
 
         for venue, acct in self._accounts.items():
             if acct.utilization > self.UTILIZATION_WARN:
-                signals.append(
-                    f"COLLATERAL_LOW {venue}: utilization {acct.utilization:.1%}"
-                )
+                signals.append(f"COLLATERAL_LOW {venue}: utilization {acct.utilization:.1%}")
 
         net_delta = sum(p.net_delta_usd for p in self._positions.values())
         if abs(net_delta) > self._risk.max_net_delta_usd:

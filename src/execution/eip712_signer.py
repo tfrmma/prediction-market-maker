@@ -32,57 +32,57 @@ just silently drops, no error, no fill, nothing.
 Collateral is pUSD now, 6 decimals, same precision as outcome tokens
 under V2 (V1 had outcome tokens at 18 decimals, that asymmetry is gone).
 """
+
 from __future__ import annotations
 
 import secrets
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Dict, Optional
-
-from eth_account import Account
-from eth_account.messages import encode_typed_data
+from typing import Any
 
 import structlog
+from eth_account import Account
+from eth_account.messages import encode_typed_data
 
 logger = structlog.get_logger(__name__)
 
 
 # Constants
-POLY_CHAIN_ID = 137                        # Polygon Mainnet
+POLY_CHAIN_ID = 137  # Polygon Mainnet
 
 # V2 Exchange contracts (post 2026-04-28 cutover). Verify against
 # https://docs.polymarket.com/resources/contracts before going live ,
 # Polymarket has changed these once already and may again.
-EXCHANGE_V2            = "0xE111180000d2663C0091e4f400237545B87B996B"
-NEG_RISK_EXCHANGE_V2    = "0xe2222d279d744050d28e00520010520000310F59"
+EXCHANGE_V2 = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEG_RISK_EXCHANGE_V2 = "0xe2222d279d744050d28e00520010520000310F59"
 
-USDC_DECIMALS  = 6
-TOKEN_DECIMALS = 6   # V2: outcome tokens are ALSO 6 decimals (not 18 like V1)
+USDC_DECIMALS = 6
+TOKEN_DECIMALS = 6  # V2: outcome tokens are ALSO 6 decimals (not 18 like V1)
 
-EXCHANGE_DOMAIN_NAME    = "Polymarket CTF Exchange"
+EXCHANGE_DOMAIN_NAME = "Polymarket CTF Exchange"
 EXCHANGE_DOMAIN_VERSION = "2"
 
 # Typed data type definitions , V2 Order struct (11 signed fields)
 ORDER_TYPES = {
     "EIP712Domain": [
-        {"name": "name",              "type": "string"},
-        {"name": "version",           "type": "string"},
-        {"name": "chainId",           "type": "uint256"},
+        {"name": "name", "type": "string"},
+        {"name": "version", "type": "string"},
+        {"name": "chainId", "type": "uint256"},
         {"name": "verifyingContract", "type": "address"},
     ],
     "Order": [
-        {"name": "salt",           "type": "uint256"},
-        {"name": "maker",          "type": "address"},
-        {"name": "signer",         "type": "address"},
-        {"name": "tokenId",        "type": "uint256"},
-        {"name": "makerAmount",    "type": "uint256"},
-        {"name": "takerAmount",    "type": "uint256"},
-        {"name": "side",           "type": "uint8"},
-        {"name": "signatureType",  "type": "uint8"},
-        {"name": "timestamp",      "type": "uint256"},
-        {"name": "metadata",       "type": "bytes32"},
-        {"name": "builder",        "type": "bytes32"},
+        {"name": "salt", "type": "uint256"},
+        {"name": "maker", "type": "address"},
+        {"name": "signer", "type": "address"},
+        {"name": "tokenId", "type": "uint256"},
+        {"name": "makerAmount", "type": "uint256"},
+        {"name": "takerAmount", "type": "uint256"},
+        {"name": "side", "type": "uint8"},
+        {"name": "signatureType", "type": "uint8"},
+        {"name": "timestamp", "type": "uint256"},
+        {"name": "metadata", "type": "bytes32"},
+        {"name": "builder", "type": "bytes32"},
     ],
 }
 
@@ -91,15 +91,15 @@ ZERO_BYTES32 = "0x" + "00" * 32
 
 # Enums
 class OrderSide(IntEnum):
-    BUY  = 0
+    BUY = 0
     SELL = 1
 
 
 class SignatureType(IntEnum):
-    EOA          = 0   # standard wallet
-    POLY_PROXY   = 1   # legacy Polymarket proxy wallet
-    GNOSIS_SAFE  = 2   # legacy Gnosis Safe wallet
-    POLY_1271    = 3   # deposit wallet (ERC-1271), recommended for new API users
+    EOA = 0  # standard wallet
+    POLY_PROXY = 1  # legacy Polymarket proxy wallet
+    GNOSIS_SAFE = 2  # legacy Gnosis Safe wallet
+    POLY_1271 = 3  # deposit wallet (ERC-1271), recommended for new API users
 
 
 # Order Definition
@@ -109,12 +109,13 @@ class OrderParams:
     Human-readable order parameters (floating point).
     Signer converts to EVM raw integers before signing.
     """
-    token_id: str          # YES or NO outcome ERC1155 token ID (string of uint256)
+
+    token_id: str  # YES or NO outcome ERC1155 token ID (string of uint256)
     side: OrderSide
-    price: float            # probability [0, 1], i.e. price per outcome token in pUSD
-    size: float              # number of outcome tokens (not collateral)
-    neg_risk: bool = False   # MUST be read from the market's `neg_risk` field
-    expiration: Optional[int] = None  # unix seconds; GTD wire-body field, NOT signed
+    price: float  # probability [0, 1], i.e. price per outcome token in pUSD
+    size: float  # number of outcome tokens (not collateral)
+    neg_risk: bool = False  # MUST be read from the market's `neg_risk` field
+    expiration: int | None = None  # unix seconds; GTD wire-body field, NOT signed
     builder_code: str = ZERO_BYTES32  # bytes32, zero unless you have a builder code
     metadata: str = ZERO_BYTES32
 
@@ -122,36 +123,37 @@ class OrderParams:
 @dataclass
 class SignedOrder:
     """Ready-to-submit order struct for Polymarket CLOB V2 REST API."""
-    salt:           str    # uint256 as string
-    maker:          str    # checksum address
-    signer:         str    # checksum address (same as maker for EOA)
-    token_id:       str    # uint256 as string
-    maker_amount:   str    # uint256 as string (6-dec)
-    taker_amount:   str    # uint256 as string (6-dec)
-    side:           int    # 0 or 1
-    signature_type: int
-    timestamp:      str    # uint256 ms, as string
-    metadata:       str    # bytes32 hex
-    builder:        str    # bytes32 hex
-    signature:      str    # hex string "0x..."
-    expiration:     str = "0"   # wire-body only field (GTD), not part of the signed struct
 
-    def to_api_dict(self) -> Dict[str, Any]:
+    salt: str  # uint256 as string
+    maker: str  # checksum address
+    signer: str  # checksum address (same as maker for EOA)
+    token_id: str  # uint256 as string
+    maker_amount: str  # uint256 as string (6-dec)
+    taker_amount: str  # uint256 as string (6-dec)
+    side: int  # 0 or 1
+    signature_type: int
+    timestamp: str  # uint256 ms, as string
+    metadata: str  # bytes32 hex
+    builder: str  # bytes32 hex
+    signature: str  # hex string "0x..."
+    expiration: str = "0"  # wire-body only field (GTD), not part of the signed struct
+
+    def to_api_dict(self) -> dict[str, Any]:
         """Serialize for Polymarket CLOB V2 POST /order endpoint."""
         return {
-            "salt":          self.salt,
-            "maker":         self.maker,
-            "signer":        self.signer,
-            "tokenId":       self.token_id,
-            "makerAmount":   self.maker_amount,
-            "takerAmount":   self.taker_amount,
-            "side":          "BUY" if self.side == 0 else "SELL",
+            "salt": self.salt,
+            "maker": self.maker,
+            "signer": self.signer,
+            "tokenId": self.token_id,
+            "makerAmount": self.maker_amount,
+            "takerAmount": self.taker_amount,
+            "side": "BUY" if self.side == 0 else "SELL",
             "signatureType": self.signature_type,
-            "timestamp":     self.timestamp,
-            "metadata":      self.metadata,
-            "builder":       self.builder,
-            "expiration":    self.expiration,
-            "signature":     self.signature,
+            "timestamp": self.timestamp,
+            "metadata": self.metadata,
+            "builder": self.builder,
+            "expiration": self.expiration,
+            "signature": self.signature,
         }
 
 
@@ -184,12 +186,14 @@ class EIP712Signer:
 
     def sign_order(self, params: OrderParams) -> SignedOrder:
         """Build, encode and sign a V2 order, ready to POST to the CLOB."""
-        salt        = self._generate_salt()
-        timestamp_ms = int(time.time() * 1000)   # V2: uniqueness via timestamp, no nonce
+        salt = self._generate_salt()
+        timestamp_ms = int(time.time() * 1000)  # V2: uniqueness via timestamp, no nonce
         verifying_contract = NEG_RISK_EXCHANGE_V2 if params.neg_risk else EXCHANGE_V2
 
         maker_amount, taker_amount = self._compute_amounts(
-            params.price, params.size, params.side,
+            params.price,
+            params.size,
+            params.side,
         )
 
         domain = {
@@ -200,17 +204,17 @@ class EIP712Signer:
         }
 
         order_struct = {
-            "salt":          salt,
-            "maker":         self._account.address,
-            "signer":        self._account.address,
-            "tokenId":       int(params.token_id),
-            "makerAmount":   maker_amount,
-            "takerAmount":   taker_amount,
-            "side":          int(params.side),
+            "salt": salt,
+            "maker": self._account.address,
+            "signer": self._account.address,
+            "tokenId": int(params.token_id),
+            "makerAmount": maker_amount,
+            "takerAmount": taker_amount,
+            "side": int(params.side),
             "signatureType": self._sig_type,
-            "timestamp":     timestamp_ms,
-            "metadata":      params.metadata,
-            "builder":       params.builder_code,
+            "timestamp": timestamp_ms,
+            "metadata": params.metadata,
+            "builder": params.builder_code,
         }
 
         signable = encode_typed_data(
@@ -265,11 +269,11 @@ class EIP712Signer:
         BUY:  makerAmount = pUSD (price*size), takerAmount = tokens (size)
         SELL: makerAmount = tokens (size), takerAmount = pUSD (price*size)
         """
-        usdc_notional  = price * size
+        usdc_notional = price * size
         token_notional = size
 
-        usdc_raw  = int(round(usdc_notional  * 10 ** USDC_DECIMALS))
-        token_raw = int(round(token_notional * 10 ** TOKEN_DECIMALS))
+        usdc_raw = round(usdc_notional * 10**USDC_DECIMALS)
+        token_raw = round(token_notional * 10**TOKEN_DECIMALS)
 
         if side == OrderSide.BUY:
             return usdc_raw, token_raw

@@ -12,13 +12,13 @@ that had nothing to do with the actual market.
 TODO: switch to the websocket allMids subscription if hedge latency
 ever actually becomes the bottleneck, right now it isn't.
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import time
 from collections import deque
-from typing import Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 import structlog
@@ -28,28 +28,28 @@ logger = structlog.get_logger(__name__)
 
 class HyperliquidPriceFeed:
     POLL_INTERVAL_S = 1.0
-    VOL_WINDOW_S = 3600.0   # 1h realized vol, annualized from log returns
+    VOL_WINDOW_S = 3600.0  # 1h realized vol, annualized from log returns
 
-    def __init__(self, info_url: str, coins: List[str]):
+    def __init__(self, info_url: str, coins: list[str]):
         self._url = info_url.rstrip("/") + "/info"
         self._coins = coins
-        self._mids: Dict[str, float] = {}
-        self._history: Dict[str, Deque[Tuple[float, float]]] = {c: deque() for c in coins}
-        self._asset_index: Dict[str, int] = {}
-        self._sz_decimals: Dict[str, int] = {}
+        self._mids: dict[str, float] = {}
+        self._history: dict[str, deque[tuple[float, float]]] = {c: deque() for c in coins}
+        self._asset_index: dict[str, int] = {}
+        self._sz_decimals: dict[str, int] = {}
         self._log = logger.bind(component="hl_price_feed")
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: aiohttp.ClientSession | None = None
 
-    def get_mid(self, coin: str) -> Optional[float]:
+    def get_mid(self, coin: str) -> float | None:
         return self._mids.get(coin)
 
-    def get_asset_index(self, coin: str) -> Optional[int]:
+    def get_asset_index(self, coin: str) -> int | None:
         return self._asset_index.get(coin)
 
     def get_sz_decimals(self, coin: str) -> int:
-        return self._sz_decimals.get(coin, 3)   # 3 is a reasonable perp default
+        return self._sz_decimals.get(coin, 3)  # 3 is a reasonable perp default
 
-    def get_realized_vol(self, coin: str) -> Optional[float]:
+    def get_realized_vol(self, coin: str) -> float | None:
         """Annualized realized vol from log returns, needs >=10 samples in the window."""
         hist = self._history.get(coin)
         if hist is None or len(hist) < 10:
@@ -57,9 +57,7 @@ class HyperliquidPriceFeed:
 
         prices = [p for _, p in hist]
         rets = [
-            math.log(prices[i] / prices[i - 1])
-            for i in range(1, len(prices))
-            if prices[i - 1] > 0
+            math.log(prices[i] / prices[i - 1]) for i in range(1, len(prices)) if prices[i - 1] > 0
         ]
         if len(rets) < 5:
             return None
@@ -75,7 +73,8 @@ class HyperliquidPriceFeed:
         session = self._session or aiohttp.ClientSession()
         try:
             async with session.post(
-                self._url, json={"type": "meta"},
+                self._url,
+                json={"type": "meta"},
                 timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 data = await resp.json()
@@ -107,11 +106,13 @@ class HyperliquidPriceFeed:
     async def _poll_once(self) -> None:
         try:
             async with self._session.post(
-                self._url, json={"type": "allMids"},
+                self._url,
+                json={"type": "allMids"},
                 timeout=aiohttp.ClientTimeout(total=3.0),
             ) as resp:
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external HTTP poll, logged,
+            # next poll cycle just tries again
             self._log.warning("hl_poll_failed", error=str(exc))
             return
 

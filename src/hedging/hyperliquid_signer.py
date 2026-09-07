@@ -19,10 +19,11 @@ EVM signature:
     name: "Exchange", version: "1", chainId: 1337,
     verifyingContract: 0x0000000000000000000000000000000000000000
 """
+
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 import msgpack
 import structlog
@@ -48,10 +49,10 @@ AGENT_TYPES = {
 
 
 def _action_hash(
-    action: Dict[str, Any],
-    vault_address: Optional[str],
+    action: dict[str, Any],
+    vault_address: str | None,
     nonce: int,
-    expires_after: Optional[int] = None,
+    expires_after: int | None = None,
 ) -> bytes:
     # dict key order matters here, msgpack.packb doesn't sort keys, it
     # packs in insertion order, which has to match what the matching
@@ -63,7 +64,7 @@ def _action_hash(
     if vault_address is None:
         packed += b"\x00"
     else:
-        addr = vault_address[2:] if vault_address.startswith("0x") else vault_address
+        addr = vault_address.removeprefix("0x")
         packed += b"\x01" + bytes.fromhex(addr)
 
     if expires_after is not None:
@@ -88,11 +89,11 @@ class HyperliquidSigner:
 
     def sign_action(
         self,
-        action: Dict[str, Any],
+        action: dict[str, Any],
         nonce: int,
-        vault_address: Optional[str] = None,
-        expires_after: Optional[int] = None,
-    ) -> Dict[str, Any]:
+        vault_address: str | None = None,
+        expires_after: int | None = None,
+    ) -> dict[str, Any]:
         """Returns the {r, s, v} signature dict the /exchange endpoint expects."""
         h = _action_hash(action, vault_address, nonce, expires_after)
         phantom_agent = {

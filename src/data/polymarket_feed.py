@@ -18,12 +18,13 @@ proxies in front of the CLOB only honor application-level pings.
 Both books get normalized into the shared YES/NO structure consumed by
 UnifiedBook.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 import structlog
 
@@ -45,24 +46,26 @@ class PolyBookSnapshot:
     Full L2 snapshot for a single Polymarket token (YES or NO).
     Prices are in cents [0, 100] → divide by 100 for probabilities.
     """
+
     condition_id: str
     token_id: str
     is_yes_token: bool
-    bids: List[PriceLevel]   # sorted descending
-    asks: List[PriceLevel]   # sorted ascending
+    bids: list[PriceLevel]  # sorted descending
+    asks: list[PriceLevel]  # sorted ascending
     timestamp_ms: int
-    recv_ts: float           # wall-clock monotonic at reception
+    recv_ts: float  # wall-clock monotonic at reception
 
 
 @dataclass
 class PolyPriceDelta:
     """Incremental update to a single level."""
+
     condition_id: str
     token_id: str
     is_yes_token: bool
-    side: str            # "BUY" | "SELL"
+    side: str  # "BUY" | "SELL"
     price: float
-    size: float          # 0.0 = level removed
+    size: float  # 0.0 = level removed
     timestamp_ms: int
     recv_ts: float
 
@@ -74,7 +77,7 @@ class PolyTrade:
     is_yes_token: bool
     price: float
     size: float
-    side: str           # aggressor side
+    side: str  # aggressor side
     trade_id: str
     timestamp_ms: int
     recv_ts: float
@@ -85,10 +88,10 @@ class PolyTrade:
 class PolyMarket:
     condition_id: str
     yes_token_id: str
-    no_token_id:  str
-    question:     str = ""
+    no_token_id: str
+    question: str = ""
     end_date_iso: str = ""
-    neg_risk:     bool = False
+    neg_risk: bool = False
 
 
 # Feed
@@ -109,28 +112,28 @@ class PolymarketFeed(BaseFeed):
     def __init__(
         self,
         ws_url: str,
-        markets: List[PolyMarket],
+        markets: list[PolyMarket],
         out_queue,
         health_queue=None,
         # Only needed if/when subscribing to the "user" channel for fills.
-        api_key: Optional[str] = None,
-        api_secret: Optional[str] = None,
-        api_passphrase: Optional[str] = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        api_passphrase: str | None = None,
     ):
         super().__init__(ws_url, "polymarket", out_queue, health_queue)
         self._markets = {m.condition_id: m for m in markets}
-        self._api_key        = api_key
-        self._api_secret     = api_secret
+        self._api_key = api_key
+        self._api_secret = api_secret
         self._api_passphrase = api_passphrase
 
         # Build reverse map: token_id → (condition_id, is_yes)
-        self._token_map: Dict[str, Tuple[str, bool]] = {}
+        self._token_map: dict[str, tuple[str, bool]] = {}
         for m in markets:
             self._token_map[m.yes_token_id] = (m.condition_id, True)
-            self._token_map[m.no_token_id]  = (m.condition_id, False)
+            self._token_map[m.no_token_id] = (m.condition_id, False)
 
         self._log = logger.bind(venue="polymarket", n_markets=len(markets))
-        self._ping_task: Optional[asyncio.Task] = None
+        self._ping_task: asyncio.Task | None = None
 
     # BaseFeed interface
     async def _build_subscribe_msgs(self) -> list:
@@ -161,7 +164,10 @@ class PolymarketFeed(BaseFeed):
             if self._ws is not None:
                 try:
                     await self._ws.send("PING")
-                except Exception:
+                except Exception:  # noqa: BLE001 -- deliberately broad, outer
+                    # reconnect loop (base_feed.py) already logs the underlying
+                    # failure once it notices the connection is down, this just
+                    # ends the now-useless ping loop without a duplicate log
                     return  # connection is going down; outer loop will reconnect
 
     async def _parse_message(self, raw: RawMessage) -> AsyncIterator:
@@ -210,9 +216,9 @@ class PolymarketFeed(BaseFeed):
         condition_id, is_yes = self._token_map[asset_id]
         ts_ms = int(msg.get("timestamp", 0) or 0)
 
-        def parse_levels(raw_levels: list) -> List[PriceLevel]:
+        def parse_levels(raw_levels: list) -> list[PriceLevel]:
             levels = []
-            for lvl in (raw_levels or []):
+            for lvl in raw_levels or []:
                 try:
                     p = float(lvl["price"])
                     # Polymarket book levels are already probability-scaled
@@ -270,11 +276,11 @@ class PolymarketFeed(BaseFeed):
                 continue
             condition_id, is_yes = self._token_map[asset_id]
             try:
-                side  = ch["side"].upper()
+                side = ch["side"].upper()
                 price = float(ch["price"])
                 if price > 1.0:
                     price = price / 100.0
-                size  = float(ch["size"])
+                size = float(ch["size"])
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -319,12 +325,13 @@ class PolymarketFeed(BaseFeed):
 @dataclass
 class PolyOwnFill:
     """A fill on one of OUR own resting orders."""
+
     condition_id: str
     token_id: str
     order_id: str
     price: float
-    size: float           # size of THIS fill (incremental, not cumulative)
-    side: str              # "BUY" | "SELL"
+    size: float  # size of THIS fill (incremental, not cumulative)
+    side: str  # "BUY" | "SELL"
     trade_id: str
     timestamp_ms: int
     recv_ts: float
@@ -333,10 +340,11 @@ class PolyOwnFill:
 @dataclass
 class PolyOwnOrderUpdate:
     """Lifecycle event for one of our own orders (placed/cancelled/etc)."""
+
     order_id: str
     condition_id: str
     token_id: str
-    status: str            # "LIVE" | "MATCHED" | "CANCELLED" | ...
+    status: str  # "LIVE" | "MATCHED" | "CANCELLED" | ...
     timestamp_ms: int
     recv_ts: float
 
@@ -359,7 +367,7 @@ class PolymarketUserFeed(BaseFeed):
     def __init__(
         self,
         ws_url: str,
-        condition_ids: List[str],
+        condition_ids: list[str],
         api_key: str,
         api_secret: str,
         api_passphrase: str,
@@ -367,10 +375,10 @@ class PolymarketUserFeed(BaseFeed):
         health_queue=None,
     ):
         super().__init__(ws_url, "polymarket_user", out_queue, health_queue)
-        self._condition_ids   = condition_ids
-        self._api_key         = api_key
-        self._api_secret      = api_secret
-        self._api_passphrase  = api_passphrase
+        self._condition_ids = condition_ids
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self._api_passphrase = api_passphrase
         self._log = logger.bind(venue="polymarket_user", n_markets=len(condition_ids))
 
     async def _build_subscribe_msgs(self) -> list:
@@ -379,7 +387,7 @@ class PolymarketUserFeed(BaseFeed):
             "markets": self._condition_ids,
             "auth": {
                 "apiKey": self._api_key,
-                "secret": self._api_secret,       # raw secret, NOT HMAC-signed
+                "secret": self._api_secret,  # raw secret, NOT HMAC-signed
                 "passphrase": self._api_passphrase,
             },
         }

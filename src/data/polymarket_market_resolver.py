@@ -9,10 +9,10 @@ GET /markets/{condition_id} is public, no auth needed. Response has a
 `tokens` list with one entry per outcome (each carrying token_id and
 outcome), plus a top-level `neg_risk` bool and `minimum_tick_size`.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import aiohttp
 import structlog
@@ -35,11 +35,12 @@ class PolymarketMarketResolver:
         self._session = session
         self._log = logger.bind(component="poly_market_resolver")
 
-    async def resolve(self, condition_id: str) -> Optional[ResolvedMarket]:
+    async def resolve(self, condition_id: str) -> ResolvedMarket | None:
         url = f"{self._rest_url}/markets/{condition_id}"
         try:
             async with self._session.get(
-                url, timeout=aiohttp.ClientTimeout(total=5.0),
+                url,
+                timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error(
@@ -49,7 +50,9 @@ class PolymarketMarketResolver:
                     )
                     return None
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external HTTP call, could
+            # fail in more ways (timeout, malformed JSON, connection reset)
+            # than are worth enumerating, logged with context, safe fallback
             self._log.error("market_resolve_error", condition_id=condition_id, error=str(exc))
             return None
 

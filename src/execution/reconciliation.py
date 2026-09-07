@@ -15,10 +15,10 @@ Polymarket positions come from the public Data API (no auth), open
 orders from the authenticated CLOB /data/orders read. Kalshi positions
 and orders both come from the authenticated portfolio endpoints.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -33,7 +33,7 @@ logger = structlog.get_logger(__name__)
 @dataclass
 class ReconciledPosition:
     market_id: str
-    net_qty: float     # signed, +long YES
+    net_qty: float  # signed, +long YES
     avg_entry: float
 
 
@@ -48,9 +48,9 @@ class StartupReconciler:
         wallet_address: str,
         data_api_url: str,
         clob_rest_url: str,
-        l2_auth: Optional[PolyL2Auth],
-        condition_to_mid: Dict[str, str],
-    ) -> List[ReconciledPosition]:
+        l2_auth: PolyL2Auth | None,
+        condition_to_mid: dict[str, str],
+    ) -> list[ReconciledPosition]:
         positions = await self._fetch_poly_positions(wallet_address, data_api_url, condition_to_mid)
         if l2_auth is not None:
             await self._cancel_poly_open_orders(clob_rest_url, l2_auth)
@@ -64,14 +64,16 @@ class StartupReconciler:
         headers = l2_auth.headers("GET", path)
         try:
             async with self._session.get(
-                url, params={"asset_type": "COLLATERAL"}, headers=headers,
+                url,
+                params={"asset_type": "COLLATERAL"},
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("poly_balance_fetch_failed", status=resp.status)
                     return 0.0
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("poly_balance_error", error=str(exc))
             return 0.0
 
@@ -85,25 +87,26 @@ class StartupReconciler:
         self,
         wallet_address: str,
         data_api_url: str,
-        condition_to_mid: Dict[str, str],
-    ) -> List[ReconciledPosition]:
+        condition_to_mid: dict[str, str],
+    ) -> list[ReconciledPosition]:
         url = f"{data_api_url.rstrip('/')}/positions"
         try:
             async with self._session.get(
-                url, params={"user": wallet_address, "sizeThreshold": "0"},
+                url,
+                params={"user": wallet_address, "sizeThreshold": "0"},
                 timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("poly_positions_fetch_failed", status=resp.status)
                     return []
                 raw = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("poly_positions_error", error=str(exc))
             return []
 
         # a market can show up as two rows (YES leg, NO leg) if the
         # account holds both, net them into one YES-equivalent qty
-        by_market: Dict[str, ReconciledPosition] = {}
+        by_market: dict[str, ReconciledPosition] = {}
         for row in raw:
             condition_id = row.get("conditionId")
             market_id = condition_to_mid.get(condition_id)
@@ -116,8 +119,8 @@ class StartupReconciler:
             if size == 0:
                 continue
 
-            signed_qty  = size if outcome == "yes" else -size
-            yes_entry   = avg_price if outcome == "yes" else (1.0 - avg_price)
+            signed_qty = size if outcome == "yes" else -size
+            yes_entry = avg_price if outcome == "yes" else (1.0 - avg_price)
 
             existing = by_market.get(market_id)
             if existing is None:
@@ -129,7 +132,9 @@ class StartupReconciler:
                 # startup estimate, on_fill will true it up from there
                 self._log.warning("poly_position_both_legs", market_id=market_id)
                 new_qty = existing.net_qty + signed_qty
-                existing.avg_entry = yes_entry if abs(signed_qty) > abs(existing.net_qty) else existing.avg_entry
+                existing.avg_entry = (
+                    yes_entry if abs(signed_qty) > abs(existing.net_qty) else existing.avg_entry
+                )
                 existing.net_qty = new_qty
 
         return list(by_market.values())
@@ -140,13 +145,15 @@ class StartupReconciler:
         headers = l2_auth.headers("GET", path)
         try:
             async with self._session.get(
-                list_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0),
+                list_url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("poly_open_orders_fetch_failed", status=resp.status)
                     return
                 orders = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("poly_open_orders_error", error=str(exc))
             return
 
@@ -156,22 +163,30 @@ class StartupReconciler:
                 continue
             await self._cancel_poly_order(clob_rest_url, l2_auth, order_id)
 
-    async def _cancel_poly_order(self, clob_rest_url: str, l2_auth: PolyL2Auth, order_id: str) -> None:
+    async def _cancel_poly_order(
+        self, clob_rest_url: str, l2_auth: PolyL2Auth, order_id: str
+    ) -> None:
         import json
+
         url = f"{clob_rest_url.rstrip('/')}/order"
         body = json.dumps({"orderID": order_id}, separators=(",", ":"))
         headers = l2_auth.headers("DELETE", "/order", body)
         try:
             async with self._session.delete(
-                url, data=body,
+                url,
+                data=body,
                 headers={**headers, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=3.0),
             ) as resp:
                 if resp.status == 200:
                     self._log.info("stale_order_cancelled", order_id=order_id, venue="polymarket")
                 else:
-                    self._log.warning("stale_order_cancel_failed", order_id=order_id, status=resp.status)
-        except Exception as exc:
+                    self._log.warning(
+                        "stale_order_cancel_failed",
+                        order_id=order_id,
+                        status=resp.status,
+                    )
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("stale_order_cancel_error", order_id=order_id, error=str(exc))
 
     # Kalshi
@@ -180,14 +195,19 @@ class StartupReconciler:
         rest_url: str,
         api_key_id: str,
         rsa_signer: KalshiRsaSigner,
-        ticker_to_mid: Dict[str, str],
-    ) -> List[ReconciledPosition]:
-        positions = await self._fetch_kalshi_positions(rest_url, api_key_id, rsa_signer, ticker_to_mid)
+        ticker_to_mid: dict[str, str],
+    ) -> list[ReconciledPosition]:
+        positions = await self._fetch_kalshi_positions(
+            rest_url, api_key_id, rsa_signer, ticker_to_mid
+        )
         await self._cancel_kalshi_open_orders(rest_url, api_key_id, rsa_signer)
         return positions
 
     async def fetch_kalshi_balance(
-        self, rest_url: str, api_key_id: str, rsa_signer: KalshiRsaSigner,
+        self,
+        rest_url: str,
+        api_key_id: str,
+        rsa_signer: KalshiRsaSigner,
     ) -> float:
         """USD balance via GET /portfolio/balance. Field name is another
         one that's shifted with the fixed-point migration, parsed
@@ -196,25 +216,30 @@ class StartupReconciler:
         headers = self._kalshi_headers(api_key_id, rsa_signer, "GET", url)
         try:
             async with self._session.get(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0),
+                url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("kalshi_balance_fetch_failed", status=resp.status)
                     return 0.0
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("kalshi_balance_error", error=str(exc))
             return 0.0
 
         if "balance_dollars" in data:
             return float(data["balance_dollars"])
         if "balance" in data:
-            return float(data["balance"]) / 100.0   # legacy cents
+            return float(data["balance"]) / 100.0  # legacy cents
         self._log.error("kalshi_balance_unexpected_shape", body=str(data)[:200])
         return 0.0
 
-    def _kalshi_headers(self, api_key_id: str, rsa_signer: KalshiRsaSigner, method: str, url: str) -> dict:
+    def _kalshi_headers(
+        self, api_key_id: str, rsa_signer: KalshiRsaSigner, method: str, url: str
+    ) -> dict:
         import time as _time
+
         path = urlparse(url).path
         ts_ms = int(_time.time() * 1000)
         return rsa_signer.headers(api_key_id, ts_ms, method, path)
@@ -224,19 +249,21 @@ class StartupReconciler:
         rest_url: str,
         api_key_id: str,
         rsa_signer: KalshiRsaSigner,
-        ticker_to_mid: Dict[str, str],
-    ) -> List[ReconciledPosition]:
+        ticker_to_mid: dict[str, str],
+    ) -> list[ReconciledPosition]:
         url = f"{rest_url.rstrip('/')}/portfolio/positions"
         headers = self._kalshi_headers(api_key_id, rsa_signer, "GET", url)
         try:
             async with self._session.get(
-                url, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0),
+                url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("kalshi_positions_fetch_failed", status=resp.status)
                     return []
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("kalshi_positions_error", error=str(exc))
             return []
 
@@ -261,20 +288,25 @@ class StartupReconciler:
         return out
 
     async def _cancel_kalshi_open_orders(
-        self, rest_url: str, api_key_id: str, rsa_signer: KalshiRsaSigner,
+        self,
+        rest_url: str,
+        api_key_id: str,
+        rsa_signer: KalshiRsaSigner,
     ) -> None:
         list_url = f"{rest_url.rstrip('/')}/portfolio/orders"
         headers = self._kalshi_headers(api_key_id, rsa_signer, "GET", list_url)
         try:
             async with self._session.get(
-                list_url, headers=headers, params={"status": "resting"},
+                list_url,
+                headers=headers,
+                params={"status": "resting"},
                 timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.error("kalshi_open_orders_fetch_failed", status=resp.status)
                     return
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external call, logged
             self._log.error("kalshi_open_orders_error", error=str(exc))
             return
 
@@ -286,12 +318,17 @@ class StartupReconciler:
             cancel_headers = self._kalshi_headers(api_key_id, rsa_signer, "DELETE", cancel_url)
             try:
                 async with self._session.delete(
-                    cancel_url, headers=cancel_headers,
+                    cancel_url,
+                    headers=cancel_headers,
                     timeout=aiohttp.ClientTimeout(total=3.0),
                 ) as resp:
                     if resp.status in (200, 204):
                         self._log.info("stale_order_cancelled", order_id=order_id, venue="kalshi")
                     else:
-                        self._log.warning("stale_order_cancel_failed", order_id=order_id, status=resp.status)
-            except Exception as exc:
+                        self._log.warning(
+                            "stale_order_cancel_failed",
+                            order_id=order_id,
+                            status=resp.status,
+                        )
+            except Exception as exc:  # noqa: BLE001 -- external call, logged
                 self._log.error("stale_order_cancel_error", order_id=order_id, error=str(exc))

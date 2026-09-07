@@ -33,12 +33,12 @@ power-law transform, retail books tend to overweight longshots:
 
 k < 1 corrects for the bias, k = 1 is a no-op.
 """
+
 from __future__ import annotations
 
 import math
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 import numpy as np
 import structlog
@@ -55,15 +55,16 @@ class ASBinaryParams:
     Calibrated parameters for the A-S binary adaptation.
     Updated by the Calibrator on a rolling basis.
     """
-    gamma: float = 0.05       # risk aversion coefficient
-    k: float     = 1.5        # order arrival intensity (fills per unit spread)
-    alpha: float = 0.002      # CVD → fair value sensitivity
-    beta: float  = 0.001      # OFI → fair value sensitivity (normalized)
-    kappa: float = 0.85       # Prelec longshot bias exponent (<1 = correct bias)
+
+    gamma: float = 0.05  # risk aversion coefficient
+    k: float = 1.5  # order arrival intensity (fills per unit spread)
+    alpha: float = 0.002  # CVD → fair value sensitivity
+    beta: float = 0.001  # OFI → fair value sensitivity (normalized)
+    kappa: float = 0.85  # Prelec longshot bias exponent (<1 = correct bias)
 
     # Spread floor/ceil guardrails
-    min_half_spread: float = 0.005   # 0.5 cent minimum
-    max_half_spread: float = 0.08    # 8 cent maximum
+    min_half_spread: float = 0.005  # 0.5 cent minimum
+    max_half_spread: float = 0.08  # 8 cent maximum
 
     # Inventory limits (contracts)
     q_max: float = 500.0
@@ -79,19 +80,19 @@ class FairValueResult:
     ts: float
 
     # Core outputs
-    p_fair: float          # Flow-adjusted fair value probability
-    p_reservation: float   # Inventory-skewed reservation price
-    bid_quote: float       # Where to place bid
-    ask_quote: float       # Where to place ask
-    half_spread: float     # Optimal half-spread δ*
+    p_fair: float  # Flow-adjusted fair value probability
+    p_reservation: float  # Inventory-skewed reservation price
+    bid_quote: float  # Where to place bid
+    ask_quote: float  # Where to place ask
+    half_spread: float  # Optimal half-spread δ*
 
     # Diagnostics
-    p_base: float          # Mid before flow adjustment
-    flow_adjustment: float # α·CVD + β·OFI
+    p_base: float  # Mid before flow adjustment
+    flow_adjustment: float  # α·CVD + β·OFI
     inventory_skew: float  # -q·γ·σ²·(T-t)
-    binary_vol: float      # p·(1-p) = σ²
-    ttres_years: float     # Time to resolution in years
-    should_quote: bool     # False if conditions make quoting unprofitable
+    binary_vol: float  # p·(1-p) = σ²
+    ttres_years: float  # Time to resolution in years
+    should_quote: bool  # False if conditions make quoting unprofitable
 
     # Risk signals
     is_stale: bool = False
@@ -110,7 +111,7 @@ class FairValueEngine:
     def compute(
         self,
         state: MarketState,
-        inventory_q: float,        # signed contracts: +long YES, -short YES
+        inventory_q: float,  # signed contracts: +long YES, -short YES
         params: ASBinaryParams,
         apply_bias_correction: bool = False,
     ) -> FairValueResult:
@@ -158,9 +159,9 @@ class FairValueEngine:
 
         # 6. Quoting guard
         should_quote = (
-            state.is_valid() and
-            ttres_s > params.min_ttres_s and
-            state.spread < 0.25  # market not completely illiquid
+            state.is_valid()
+            and ttres_s > params.min_ttres_s
+            and state.spread < 0.25  # market not completely illiquid
         )
 
         # 7. Reservation price (inventory skew)
@@ -212,7 +213,7 @@ class FairValueEngine:
 
         # 10. Staleness check
         age_s = now - (state.book_ts_ms / 1000.0) if state.book_ts_ms else 0
-        is_stale = age_s > 5.0   # book older than 5s = stale
+        is_stale = age_s > 5.0  # book older than 5s = stale
 
         return FairValueResult(
             market_id=state.market_id,
@@ -245,7 +246,7 @@ class FairValueEngine:
 
         Inverse: given w(p) = p_market, solve for p_true ≈ p_market
         using the inverse Prelec function (numerical).
-        
+
         Simple approximation: logit-space power transform
         logit(p_true) = logit(p_market)^(1/κ)  [maintains monotonicity]
         """
@@ -273,13 +274,13 @@ class ParameterCalibrator:
     In production this runs in a background task on a 5-min timer.
     """
 
-    WINDOW = 500       # observations for rolling OLS
+    WINDOW = 500  # observations for rolling OLS
 
     def __init__(self, base_params: ASBinaryParams):
         self._params = base_params
         # Circular buffers for regression
-        self._X: list = []   # [(cvd, ofi_norm), ...]
-        self._y: list = []   # [delta_mid, ...]
+        self._X: list[tuple[float, float]] = []  # [(cvd, ofi_norm), ...]
+        self._y: list[float] = []  # [delta_mid, ...]
 
     def observe(self, cvd: float, ofi_norm: float, delta_mid_next: float) -> None:
         """Record one observation for calibration."""
@@ -310,11 +311,11 @@ class ParameterCalibrator:
 
             # Regularize: don't let coefficients jump wildly
             alpha_new = 0.7 * self._params.alpha + 0.3 * float(alpha_new)
-            beta_new  = 0.7 * self._params.beta  + 0.3 * float(beta_new)
+            beta_new = 0.7 * self._params.beta + 0.3 * float(beta_new)
 
             # Sanity bounds
             alpha_new = np.clip(alpha_new, -0.01, 0.01)
-            beta_new  = np.clip(beta_new,  -0.01, 0.01)
+            beta_new = np.clip(beta_new, -0.01, 0.01)
 
             self._params = ASBinaryParams(
                 gamma=self._params.gamma,
@@ -344,7 +345,7 @@ class ParameterCalibrator:
         self,
         max_drawdown_usd: float,
         notional_usd: float,
-        sigma_p: float = 0.10,   # assumed mid-price volatility
+        sigma_p: float = 0.10,  # assumed mid-price volatility
     ) -> float:
         """
         Derive γ from risk tolerance.
@@ -354,7 +355,7 @@ class ParameterCalibrator:
         if notional_usd <= 0 or sigma_p <= 0:
             return self._params.gamma
 
-        gamma = 2 * max_drawdown_usd / (notional_usd * sigma_p ** 2)
+        gamma = 2 * max_drawdown_usd / (notional_usd * sigma_p**2)
         gamma = np.clip(gamma, 0.001, 1.0)
         logger.info("gamma_calibrated", gamma=round(gamma, 5))
         return float(gamma)

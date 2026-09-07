@@ -29,60 +29,63 @@ already carries for the binary case. Useful for checking the pipeline
 holds together (consistency, no crashes, correct settlement), not for
 estimating real strategy performance.
 """
+
 from __future__ import annotations
 
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import structlog
 
-from src.data.unified_book import MarketState, BookSource
-from src.data.categorical_book import CategoricalBookAggregator, CategoricalMarketState
-from src.pricing.covariance import CategoricalCovarianceEstimator
-from src.pricing.categorical_fair_value import CategoricalFairValueEngine, CategoricalASParams
-from src.pricing.categorical_skew import CategoricalSkewEngine
-from src.inventory.manager import InventoryManager
 from config.settings import RiskProfile
+from src.data.categorical_book import CategoricalBookAggregator
+from src.data.unified_book import BookSource, MarketState
+from src.inventory.manager import InventoryManager
+from src.pricing.categorical_fair_value import (
+    CategoricalASParams,
+    CategoricalFairValueEngine,
+)
+from src.pricing.categorical_skew import CategoricalSkewEngine
+from src.pricing.covariance import CategoricalCovarianceEstimator
 
 logger = structlog.get_logger(__name__)
 
 
 @dataclass
 class CategoricalSimConfig:
-    outcome_ids: List[str] = field(default_factory=lambda: ["A", "B", "C", "D"])
-    p0: Optional[Dict[str, float]] = None   # defaults to uniform 1/N if omitted
+    outcome_ids: list[str] = field(default_factory=lambda: ["A", "B", "C", "D"])
+    p0: dict[str, float] | None = None  # defaults to uniform 1/N if omitted
 
     resolution_s: float = 86400.0
     tick_s: float = 1.0
 
-    score_vol: float = 0.04             # per-tick vol of each outcome's underlying score
-    common_shock_weight: float = 0.30   # fraction of variance shared across outcomes
+    score_vol: float = 0.04  # per-tick vol of each outcome's underlying score
+    common_shock_weight: float = 0.30  # fraction of variance shared across outcomes
 
     A_bid: float = 1.0
     A_ask: float = 1.0
     k_arrival: float = 1.8
 
     order_size_usd: float = 30.0
-    max_position_contracts: float = 500.0   # simple per-outcome risk cap, real position
-                                             # limits live in InventoryManager/compute_order_size_usd,
-                                             # this backtest doesn't wire those in, so we need
-                                             # something to keep a long run from ballooning
+    max_position_contracts: float = 500.0  # simple per-outcome risk cap, real position
+    # limits live in InventoryManager/compute_order_size_usd,
+    # this backtest doesn't wire those in, so we need
+    # something to keep a long run from ballooning
     random_seed: int = 42
 
 
 @dataclass
 class CategoricalSimPath:
-    outcome_ids: List[str]
-    probs: np.ndarray        # (n_steps+1, n_outcomes), each row sums to 1
+    outcome_ids: list[str]
+    probs: np.ndarray  # (n_steps+1, n_outcomes), each row sums to 1
     tick_s: float
     winner: str
     rng: np.random.Generator
     cfg: CategoricalSimConfig
 
-    def simulate_arrivals(self, bid: float, ask: float, mid: float, dt: float) -> Tuple[bool, bool]:
+    def simulate_arrivals(self, bid: float, ask: float, mid: float, dt: float) -> tuple[bool, bool]:
         """Same Poisson fill model as backtest_simulator.py's SimPath,
         applied independently per outcome."""
         cfg = self.cfg
@@ -127,8 +130,12 @@ class CategoricalMarketSimulator:
         winner = cfg.outcome_ids[int(np.argmax(probs[-1]))]
 
         return CategoricalSimPath(
-            outcome_ids=cfg.outcome_ids, probs=probs, tick_s=cfg.tick_s,
-            winner=winner, rng=self._rng, cfg=cfg,
+            outcome_ids=cfg.outcome_ids,
+            probs=probs,
+            tick_s=cfg.tick_s,
+            winner=winner,
+            rng=self._rng,
+            cfg=cfg,
         )
 
 
@@ -151,10 +158,10 @@ class CategoricalBacktestResult:
     fill_rate: float
     n_quotes: int
 
-    max_avg_arb_gap: float    # mean |arb_gap_mint_and_dump| + |arb_gap_buy_basket| over the run
+    max_avg_arb_gap: float  # mean |arb_gap_mint_and_dump| + |arb_gap_buy_basket| over the run
     winner: str
 
-    per_outcome_fills: Dict[str, int]
+    per_outcome_fills: dict[str, int]
     sharpe: float
     max_drawdown: float
 
@@ -177,8 +184,8 @@ class CategoricalBacktestRunner:
 
     def run(
         self,
-        params: Optional[CategoricalASParams] = None,
-        path: Optional[CategoricalSimPath] = None,
+        params: CategoricalASParams | None = None,
+        path: CategoricalSimPath | None = None,
     ) -> CategoricalBacktestResult:
         cfg = self._cfg
         params = params or CategoricalASParams()
@@ -200,11 +207,11 @@ class CategoricalBacktestRunner:
         # "now" so a fast backtest doesn't look infinitely stale to it.
         sim_start_wall = time.time()
 
-        fills: List[CategoricalFillRecord] = []
-        per_outcome_fills: Dict[str, int] = {oid: 0 for oid in outcome_ids}
+        fills: list[CategoricalFillRecord] = []
+        per_outcome_fills: dict[str, int] = {oid: 0 for oid in outcome_ids}
         n_quotes = 0
-        arb_gap_samples: List[float] = []
-        pnl_series: List[float] = [0.0]
+        arb_gap_samples: list[float] = []
+        pnl_series: list[float] = [0.0]
         realized_pnl = 0.0
 
         for t in range(n_steps):
@@ -215,9 +222,15 @@ class CategoricalBacktestRunner:
             for i, oid in enumerate(outcome_ids):
                 p = float(row[i])
                 state = MarketState(
-                    market_id=oid, source=BookSource.KALSHI, ts=float(t),
-                    p_mid=p, p_bid=p - 0.005, p_ask=p + 0.005, spread=0.01,
-                    resolution_ts=int(cfg.resolution_s), time_to_resolution_s=ttres_s,
+                    market_id=oid,
+                    source=BookSource.KALSHI,
+                    ts=float(t),
+                    p_mid=p,
+                    p_bid=p - 0.005,
+                    p_ask=p + 0.005,
+                    spread=0.01,
+                    resolution_ts=int(cfg.resolution_s),
+                    time_to_resolution_s=ttres_s,
                     book_ts_ms=int((sim_start_wall + t * dt) * 1000),
                 )
                 inv.update_mid(oid, p)
@@ -228,7 +241,9 @@ class CategoricalBacktestRunner:
                 continue
 
             cov_est.observe(basket)
-            arb_gap_samples.append(abs(basket.arb_gap_mint_and_dump) + abs(basket.arb_gap_buy_basket))
+            arb_gap_samples.append(
+                abs(basket.arb_gap_mint_and_dump) + abs(basket.arb_gap_buy_basket)
+            )
 
             fv_result = self._fv_engine.compute(basket, params)
             if not fv_result.should_quote:
@@ -250,21 +265,28 @@ class CategoricalBacktestRunner:
                 net_qty = inv.get_net_qty(oid)
 
                 if bid_hit and net_qty < cfg.max_position_contracts:
-                    size = min(cfg.order_size_usd / max(bid, 0.01), cfg.max_position_contracts - net_qty)
+                    size = min(
+                        cfg.order_size_usd / max(bid, 0.01),
+                        cfg.max_position_contracts - net_qty,
+                    )
                     if size > 0:
                         inv.on_fill(oid, "BUY", bid, size, collateral_used=bid * size)
                         fills.append(CategoricalFillRecord(oid, t * dt, "BUY", bid, size))
                         per_outcome_fills[oid] += 1
 
                 if ask_hit and net_qty > -cfg.max_position_contracts:
-                    size = min(cfg.order_size_usd / max(1 - ask, 0.01), cfg.max_position_contracts + net_qty)
+                    size = min(
+                        cfg.order_size_usd / max(1 - ask, 0.01),
+                        cfg.max_position_contracts + net_qty,
+                    )
                     if size > 0:
                         inv.on_fill(oid, "SELL", ask, size, collateral_used=(1 - ask) * size)
                         fills.append(CategoricalFillRecord(oid, t * dt, "SELL", ask, size))
                         per_outcome_fills[oid] += 1
 
             unrealized = sum(
-                inv.get_position(oid).unrealized_pnl for oid in outcome_ids
+                inv.get_position(oid).unrealized_pnl
+                for oid in outcome_ids
                 if inv.get_position(oid) is not None
             )
             pnl_series.append(realized_pnl + unrealized)
@@ -273,7 +295,7 @@ class CategoricalBacktestRunner:
         settlement_pnl = 0.0
         for oid in outcome_ids:
             settlement_pnl += inv.on_resolution(oid, resolved_yes=(oid == path.winner))
-        realized_pnl = sum(inv._realized_pnl.values())   # includes settlement, see on_resolution
+        realized_pnl = sum(inv._realized_pnl.values())  # includes settlement, see on_resolution
         final_pnl = realized_pnl
         pnl_series.append(final_pnl)
 

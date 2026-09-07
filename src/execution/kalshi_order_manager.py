@@ -17,13 +17,13 @@ sells YES (selling YES is economically the same as buying NO at
 1-price, but the API quotes everything in YES terms so we never have
 to build a NO-side order ourselves).
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 import time
 import uuid
-from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import aiohttp
@@ -32,7 +32,13 @@ import structlog
 from config.settings import RiskProfile
 from src.data.unified_book import MarketState
 from src.execution.kalshi_auth import KalshiRsaSigner
-from src.execution.order_types import FlickeringFilter, ManagedOrder, OrderSideStr, OrderStatus, round_to_tick
+from src.execution.order_types import (
+    FlickeringFilter,
+    ManagedOrder,
+    OrderSideStr,
+    OrderStatus,
+    round_to_tick,
+)
 from src.pricing.fair_value import FairValueResult
 
 logger = structlog.get_logger(__name__)
@@ -49,25 +55,25 @@ class KalshiOrderManager:
         rsa_signer: KalshiRsaSigner,
         risk_profile: RiskProfile,
         rest_url: str,
-        flickering_filter: Optional[FlickeringFilter] = None,
+        flickering_filter: FlickeringFilter | None = None,
     ):
-        self._session   = http_session
-        self._api_key   = api_key_id
-        self._rsa       = rsa_signer
-        self._risk      = risk_profile
-        self._rest_url  = rest_url.rstrip("/")
-        self._flicker   = flickering_filter or FlickeringFilter(
+        self._session = http_session
+        self._api_key = api_key_id
+        self._rsa = rsa_signer
+        self._risk = risk_profile
+        self._rest_url = rest_url.rstrip("/")
+        self._flicker = flickering_filter or FlickeringFilter(
             window_ms=risk_profile.flickering_window_ms,
             cancel_threshold=risk_profile.flickering_cancel_threshold,
             freeze_ms=risk_profile.toxic_flow_pause_ms,
         )
 
-        self._live: Dict[Tuple[str, str], ManagedOrder] = {}
-        self._all: Dict[str, ManagedOrder] = {}
+        self._live: dict[tuple[str, str], ManagedOrder] = {}
+        self._all: dict[str, ManagedOrder] = {}
         # tick_size field on Market got removed 2026-05-07 in favor of
         # price_ranges/price_level_structure, resolved lazily per ticker
         # and cached since it doesn't change mid-session
-        self._tick_cache: Dict[str, float] = {}
+        self._tick_cache: dict[str, float] = {}
 
         self._log = logger.bind(component="kalshi_order_manager")
 
@@ -87,14 +93,16 @@ class KalshiOrderManager:
         url = f"{self._rest_url}/markets/{ticker}"
         try:
             async with self._session.get(
-                url, timeout=aiohttp.ClientTimeout(total=5.0),
+                url,
+                timeout=aiohttp.ClientTimeout(total=5.0),
             ) as resp:
                 if resp.status != 200:
                     self._log.warning("tick_resolve_failed", ticker=ticker, status=resp.status)
                     self._tick_cache[ticker] = default
                     return default
                 data = await resp.json()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- external HTTP call, logged
+            # with context, falls back to a safe default tick size
             self._log.warning("tick_resolve_error", ticker=ticker, error=str(exc))
             self._tick_cache[ticker] = default
             return default
@@ -135,20 +143,22 @@ class KalshiOrderManager:
         tick_size = await self._resolve_tick(ticker)
 
         for side_str, quote_price in [
-            ("BUY",  fv.bid_quote),
+            ("BUY", fv.bid_quote),
             ("SELL", fv.ask_quote),
         ]:
             opposite = "SELL" if side_str == "BUY" else "BUY"
             opp_order = self._live.get((market_id, opposite))
             if opp_order and opp_order.status == OrderStatus.OPEN:
-                crosses = (
-                    (side_str == "BUY"  and quote_price >= opp_order.price) or
-                    (side_str == "SELL" and quote_price <= opp_order.price)
+                crosses = (side_str == "BUY" and quote_price >= opp_order.price) or (
+                    side_str == "SELL" and quote_price <= opp_order.price
                 )
                 if crosses:
                     self._log.warning(
-                        "stp_guard", market_id=market_id, side=side_str,
-                        quote_price=quote_price, opposite_price=opp_order.price,
+                        "stp_guard",
+                        market_id=market_id,
+                        side=side_str,
+                        quote_price=quote_price,
+                        opposite_price=opp_order.price,
                     )
                     continue
 
@@ -156,7 +166,9 @@ class KalshiOrderManager:
                 self._log.debug("quote_frozen_by_flicker", market_id=market_id, side=side_str)
                 continue
 
-            await self._update_side(market_id, side_str, quote_price, fv, ticker, order_size_usd, tick_size)
+            await self._update_side(
+                market_id, side_str, quote_price, fv, ticker, order_size_usd, tick_size
+            )
 
     async def _update_side(
         self,
@@ -172,7 +184,9 @@ class KalshiOrderManager:
         live = self._live.get(key)
 
         if live is None:
-            await self._place_order(market_id, side_str, quote_price, ticker, order_size_usd, tick_size)
+            await self._place_order(
+                market_id, side_str, quote_price, ticker, order_size_usd, tick_size
+            )
             return
 
         age_s = time.monotonic() - live.placed_ts
@@ -193,7 +207,9 @@ class KalshiOrderManager:
         )
         cancelled = await self._cancel_order(live)
         if cancelled:
-            await self._place_order(market_id, side_str, quote_price, ticker, order_size_usd, tick_size)
+            await self._place_order(
+                market_id, side_str, quote_price, ticker, order_size_usd, tick_size
+            )
 
     # Order operations
     def _auth_headers(self, method: str, url: str) -> dict:
@@ -209,7 +225,7 @@ class KalshiOrderManager:
         ticker: str,
         size_usd: float,
         tick_size: float = 0.01,
-    ) -> Optional[ManagedOrder]:
+    ) -> ManagedOrder | None:
         price = round_to_tick(price, tick_size)
         n_contracts = round(size_usd / max(price, tick_size), 2)
         if n_contracts <= 0:
@@ -232,7 +248,8 @@ class KalshiOrderManager:
         headers = self._auth_headers("POST", url)
         try:
             async with self._session.post(
-                url, data=body_str,
+                url,
+                data=body_str,
                 headers={**headers, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=3.0),
             ) as resp:
@@ -251,7 +268,7 @@ class KalshiOrderManager:
                         price=price,
                     )
                     return None
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._log.error("order_timeout", market_id=market_id, side=side_str)
             return None
         except aiohttp.ClientError as exc:
@@ -284,7 +301,7 @@ class KalshiOrderManager:
         return order
 
     @staticmethod
-    def _resolve_placed_status(body: dict, n_contracts: float) -> Tuple[OrderStatus, float]:
+    def _resolve_placed_status(body: dict, n_contracts: float) -> tuple[OrderStatus, float]:
         """
         Create-order (V2) returns fill_count and remaining_count right in
         the response, no need to guess or poll for it. Used to just leave
@@ -309,26 +326,37 @@ class KalshiOrderManager:
         headers = self._auth_headers("DELETE", url)
         try:
             async with self._session.delete(
-                url, headers=headers,
+                url,
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=2.0),
             ) as resp:
                 if resp.status in (200, 204):
                     order.status = OrderStatus.CANCELLED
                     self._flicker.record_cancel(order.market_id, order.side.value, time.monotonic())
                     del self._live[(order.market_id, order.side.value)]
-                    self._log.info("order_cancelled", order_id=order.order_id, market_id=order.market_id)
+                    self._log.info(
+                        "order_cancelled",
+                        order_id=order.order_id,
+                        market_id=order.market_id,
+                    )
                     return True
                 else:
                     text = await resp.text()
-                    self._log.warning("cancel_failed", status=resp.status, body=text[:200], order_id=order.order_id)
+                    self._log.warning(
+                        "cancel_failed",
+                        status=resp.status,
+                        body=text[:200],
+                        order_id=order.order_id,
+                    )
                     return False
-        except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        except (TimeoutError, aiohttp.ClientError) as exc:
             self._log.error("cancel_error", error=str(exc), order_id=order.order_id)
             return False
 
     async def _cancel_all(self, market_id: str, reason: str = "") -> None:
         to_cancel = [
-            order for (mid, _), order in self._live.items()
+            order
+            for (mid, _), order in self._live.items()
             if mid == market_id and order.status in (OrderStatus.OPEN, OrderStatus.PENDING)
         ]
         if to_cancel:
@@ -342,7 +370,7 @@ class KalshiOrderManager:
             await self._cancel_order(self._live[key])
 
     # Fill handling
-    def mark_filled(self, order_id: str, fill_size: float) -> Optional[ManagedOrder]:
+    def mark_filled(self, order_id: str, fill_size: float) -> ManagedOrder | None:
         order = self._all.get(order_id)
         if order is None:
             return None
@@ -355,8 +383,8 @@ class KalshiOrderManager:
             order.status = OrderStatus.PARTIAL_FILL
         return order
 
-    def get_live_quotes(self, market_id: str) -> Dict[str, Optional[ManagedOrder]]:
+    def get_live_quotes(self, market_id: str) -> dict[str, ManagedOrder | None]:
         return {
-            "BUY":  self._live.get((market_id, "BUY")),
+            "BUY": self._live.get((market_id, "BUY")),
             "SELL": self._live.get((market_id, "SELL")),
         }

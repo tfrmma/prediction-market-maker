@@ -10,17 +10,17 @@ secret ARN is configured. boto3 is imported lazily so this module, and
 anything that imports it, doesn't gain a hard dependency on it for
 people who just want the env var path.
 """
+
 from __future__ import annotations
 
 import os
-from typing import Optional
 
 import structlog
 
 logger = structlog.get_logger(__name__)
 
 
-def load_secret(env_var: str, secrets_manager_arn_env_var: Optional[str] = None) -> str:
+def load_secret(env_var: str, secrets_manager_arn_env_var: str | None = None) -> str:
     """
     Resolve a secret value. If `secrets_manager_arn_env_var` is set and
     the corresponding env var holds an ARN, fetch from AWS Secrets
@@ -51,8 +51,11 @@ def _load_from_aws_secrets_manager(secret_arn: str) -> str:
     client = boto3.client("secretsmanager")
     resp = client.get_secret_value(SecretId=secret_arn)
     secret = resp.get("SecretString")
-    if secret is None:
-        raise RuntimeError(f"secret {secret_arn} has no SecretString (binary secrets aren't supported here)")
+    if not isinstance(secret, str):
+        raise RuntimeError(  # noqa: TRY004 -- malformed AWS response, not a
+            # caller type error, keep consistent with the sibling RuntimeError above
+            f"secret {secret_arn} has no SecretString (binary secrets aren't supported here)"
+        )
 
     logger.info("secret_loaded_from_aws", secret_arn=secret_arn)
     return secret

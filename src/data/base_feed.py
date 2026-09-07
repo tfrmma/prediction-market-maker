@@ -2,14 +2,15 @@
 Base websocket feed: reconnect with backoff, detect sequence gaps and
 force a resync, track feed lag, push health metrics to a queue.
 """
+
 from __future__ import annotations
 
 import asyncio
 import time
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import AsyncIterator, Callable, Optional
 
 import structlog
 
@@ -18,33 +19,34 @@ logger = structlog.get_logger(__name__)
 
 # Types
 class FeedStatus(str, Enum):
-    CONNECTING   = "connecting"
-    CONNECTED    = "connected"
-    RESYNCING    = "resyncing"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RESYNCING = "resyncing"
     DISCONNECTED = "disconnected"
-    FAILED       = "failed"
+    FAILED = "failed"
 
 
 @dataclass
 class FeedHealth:
     venue: str
     status: FeedStatus
-    last_msg_ts: float      = 0.0   # wall clock of last received message
-    feed_lag_ms: float      = 0.0   # exchange_ts - wall_clock (negative = we're ahead)
-    reconnect_count: int    = 0
-    sequence_gaps: int      = 0
-    messages_total: int     = 0
-    bytes_total: int        = 0
-    ts: float               = field(default_factory=time.monotonic)
+    last_msg_ts: float = 0.0  # wall clock of last received message
+    feed_lag_ms: float = 0.0  # exchange_ts - wall_clock (negative = we're ahead)
+    reconnect_count: int = 0
+    sequence_gaps: int = 0
+    messages_total: int = 0
+    bytes_total: int = 0
+    ts: float = field(default_factory=time.monotonic)
 
 
 @dataclass
 class RawMessage:
     """Envelope around raw WS bytes with reception metadata."""
+
     venue: str
     payload: bytes
-    recv_ts: float     # time.monotonic() at reception
-    recv_wall: float   # time.time() for exchange-ts comparison
+    recv_ts: float  # time.monotonic() at reception
+    recv_wall: float  # time.time() for exchange-ts comparison
 
 
 # Base Feed
@@ -61,17 +63,17 @@ class BaseFeed(ABC):
 
     # Reconnection config
     RECONNECT_BASE_DELAY_S: float = 0.5
-    RECONNECT_MAX_DELAY_S: float  = 30.0
-    RECONNECT_JITTER: float       = 0.1
-    HEARTBEAT_INTERVAL_S: float   = 20.0
-    STALE_FEED_TIMEOUT_S: float   = 10.0   # seconds without msg → reconnect
+    RECONNECT_MAX_DELAY_S: float = 30.0
+    RECONNECT_JITTER: float = 0.1
+    HEARTBEAT_INTERVAL_S: float = 20.0
+    STALE_FEED_TIMEOUT_S: float = 10.0  # seconds without msg → reconnect
 
     def __init__(
         self,
         url: str,
         venue: str,
         out_queue: asyncio.Queue,
-        health_queue: Optional[asyncio.Queue] = None,
+        health_queue: asyncio.Queue | None = None,
     ):
         self._url = url
         self._venue = venue
@@ -79,7 +81,7 @@ class BaseFeed(ABC):
         self._health_queue = health_queue
         self._health = FeedHealth(venue=venue, status=FeedStatus.DISCONNECTED)
         self._shutdown = asyncio.Event()
-        self._last_seq: Optional[int] = None
+        self._last_seq: int | None = None
         self._ws = None
         self._log = logger.bind(venue=venue)
 
@@ -93,8 +95,10 @@ class BaseFeed(ABC):
         while not self._shutdown.is_set():
             try:
                 await self._connect_and_consume()
-                delay = self.RECONNECT_BASE_DELAY_S   # reset on clean exit
-            except Exception as exc:
+                delay = self.RECONNECT_BASE_DELAY_S  # reset on clean exit
+            except Exception as exc:  # noqa: BLE001 -- reconnect loop, must
+                # survive any failure mode a network read can throw, narrowing
+                # this risks missing one and taking the whole feed down instead
                 self._health.reconnect_count += 1
                 self._health.status = FeedStatus.DISCONNECTED
                 self._log.warning(
@@ -129,11 +133,11 @@ class BaseFeed(ABC):
         """
         ...
 
-    def _extract_sequence(self, payload: bytes) -> Optional[int]:
+    def _extract_sequence(self, payload: bytes) -> int | None:
         """Override to enable gap detection."""
         return None
 
-    def _extract_exchange_ts(self, payload: bytes) -> Optional[int]:
+    def _extract_exchange_ts(self, payload: bytes) -> int | None:
         """Override to return exchange timestamp in ms."""
         return None
 
@@ -148,15 +152,18 @@ class BaseFeed(ABC):
 
         # websockets >=13 renamed extra_headers -> additional_headers.
         # TODO: just pin the version in pyproject and drop this shim
-        connect_kwargs: dict = dict(
-            ping_interval=self.HEARTBEAT_INTERVAL_S,
-            ping_timeout=10,
-            max_size=2**23,   # 8MB frame limit
-        )
+        connect_kwargs = {
+            "ping_interval": self.HEARTBEAT_INTERVAL_S,
+            "ping_timeout": 10,
+            "max_size": 2**23,  # 8MB frame limit
+        }
         if headers:
             import inspect
+
             sig = inspect.signature(websockets.connect)
-            header_kw = "additional_headers" if "additional_headers" in sig.parameters else "extra_headers"
+            header_kw = (
+                "additional_headers" if "additional_headers" in sig.parameters else "extra_headers"
+            )
             connect_kwargs[header_kw] = headers
 
         async with websockets.connect(self._url, **connect_kwargs) as ws:
@@ -179,9 +186,9 @@ class BaseFeed(ABC):
             if self._shutdown.is_set():
                 return
 
-            recv_ts   = time.monotonic()
+            recv_ts = time.monotonic()
             recv_wall = time.time()
-            payload   = raw_bytes if isinstance(raw_bytes, bytes) else raw_bytes.encode()
+            payload = raw_bytes if isinstance(raw_bytes, bytes) else raw_bytes.encode()
 
             raw = RawMessage(
                 venue=self._venue,
@@ -214,9 +221,9 @@ class BaseFeed(ABC):
                 self._health.feed_lag_ms = (recv_wall * 1000) - exch_ts
 
             # Update health metrics
-            self._health.last_msg_ts  = recv_ts
+            self._health.last_msg_ts = recv_ts
             self._health.messages_total += 1
-            self._health.bytes_total  += len(payload)
+            self._health.bytes_total += len(payload)
 
             # Dispatch parsed events downstream
             async for event in self._parse_message(raw):
@@ -229,9 +236,7 @@ class BaseFeed(ABC):
             if self._health.last_msg_ts > 0:
                 age = time.monotonic() - self._health.last_msg_ts
                 if age > self.STALE_FEED_TIMEOUT_S:
-                    raise RuntimeError(
-                        f"Feed stale: no message in {age:.1f}s"
-                    )
+                    raise RuntimeError(f"Feed stale: no message in {age:.1f}s")
 
     async def _emit_health(self) -> None:
         self._health.ts = time.monotonic()

@@ -3,13 +3,13 @@ Order bookkeeping types shared across venues. Used to live inline in
 order_manager.py, pulled out here once Kalshi needed the same
 ManagedOrder/FlickeringFilter machinery instead of a copy-paste.
 """
+
 from __future__ import annotations
 
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, Dict
 
 import structlog
 
@@ -29,17 +29,17 @@ def round_to_tick(price: float, tick_size: float) -> float:
 
 
 class OrderStatus(str, Enum):
-    PENDING      = "pending"      # sent, awaiting ack
-    OPEN         = "open"         # on book
+    PENDING = "pending"  # sent, awaiting ack
+    OPEN = "open"  # on book
     PARTIAL_FILL = "partial_fill"
-    FILLED       = "filled"
-    CANCELLED    = "cancelled"
-    REJECTED     = "rejected"
-    FAILED       = "failed"       # network/API error
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
+    FAILED = "failed"  # network/API error
 
 
 class OrderSideStr(str, Enum):
-    BUY  = "BUY"
+    BUY = "BUY"
     SELL = "SELL"
 
 
@@ -47,13 +47,13 @@ class OrderSideStr(str, Enum):
 class ManagedOrder:
     order_id: str
     market_id: str
-    token_id: str          # Polymarket token id, or the Kalshi ticker
+    token_id: str  # Polymarket token id, or the Kalshi ticker
     side: OrderSideStr
-    price: float            # quote price (probability)
-    size: float              # contracts
-    placed_ts: float         # time.monotonic()
-    status: OrderStatus  = OrderStatus.PENDING
-    filled_size: float   = 0.0
+    price: float  # quote price (probability)
+    size: float  # contracts
+    placed_ts: float  # time.monotonic()
+    status: OrderStatus = OrderStatus.PENDING
+    filled_size: float = 0.0
     last_update_ts: float = field(default_factory=time.monotonic)
 
 
@@ -73,12 +73,10 @@ class FlickeringFilter:
         self._window_ms = window_ms
         self._threshold = cancel_threshold
         self._freeze_ms = freeze_ms
-        self._cancels: Dict[str, Dict[str, Deque[float]]] = defaultdict(
+        self._cancels: dict[str, dict[str, deque[float]]] = defaultdict(
             lambda: {"BUY": deque(), "SELL": deque()}
         )
-        self._frozen: Dict[str, Dict[str, float]] = defaultdict(
-            lambda: {"BUY": 0.0, "SELL": 0.0}
-        )
+        self._frozen: dict[str, dict[str, float]] = defaultdict(lambda: {"BUY": 0.0, "SELL": 0.0})
 
     def record_cancel(self, market_id: str, side: str, ts: float) -> None:
         q = self._cancels[market_id][side]

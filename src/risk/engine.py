@@ -9,6 +9,7 @@ spike, intraday drawdown breach, or a fast loss over a rolling window.
 PnL is decomposed per market as spread_capture + inventory_pnl +
 adverse_selection_cost, mostly so post-mortems don't turn into guesswork.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +17,6 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, Dict, List, Optional, Tuple
 
 import structlog
 
@@ -27,12 +27,12 @@ logger = structlog.get_logger(__name__)
 
 # Types
 class KillReason(str, Enum):
-    DRAWDOWN         = "intraday_drawdown_limit"
-    LOSS_RATE        = "loss_per_time_limit"
-    API_FAILURE      = "consecutive_api_failures"
-    STATE_DESYNC     = "book_state_desync"
-    LATENCY_SPIKE    = "anomalous_fill_latency"
-    MANUAL           = "manual_override"
+    DRAWDOWN = "intraday_drawdown_limit"
+    LOSS_RATE = "loss_per_time_limit"
+    API_FAILURE = "consecutive_api_failures"
+    STATE_DESYNC = "book_state_desync"
+    LATENCY_SPIKE = "anomalous_fill_latency"
+    MANUAL = "manual_override"
 
 
 @dataclass
@@ -41,9 +41,9 @@ class PnLSnapshot:
     ts: float
 
     # Decomposition
-    spread_capture:    float = 0.0   # pure MM edge
-    inventory_pnl:     float = 0.0   # mark-to-market on open inventory
-    adverse_selection: float = 0.0   # cost of filling toxic flow (negative)
+    spread_capture: float = 0.0  # pure MM edge
+    inventory_pnl: float = 0.0  # mark-to-market on open inventory
+    adverse_selection: float = 0.0  # cost of filling toxic flow (negative)
 
     # Totals
     realized_pnl: float = 0.0
@@ -67,7 +67,7 @@ class FillEvent:
     order_id: str
     fill_price: float
     fill_size: float
-    side: str           # "BUY" or "SELL"
+    side: str  # "BUY" or "SELL"
     mid_at_fill: float
     ts: float
 
@@ -75,11 +75,11 @@ class FillEvent:
 @dataclass
 class RiskStatus:
     kill_active: bool = False
-    kill_reason: Optional[KillReason] = None
-    kill_ts: Optional[float] = None
+    kill_reason: KillReason | None = None
+    kill_ts: float | None = None
     consecutive_api_failures: int = 0
     last_book_ts: float = 0.0
-    pnl: Dict[str, PnLSnapshot] = field(default_factory=dict)
+    pnl: dict[str, PnLSnapshot] = field(default_factory=dict)
 
 
 # Risk Engine
@@ -105,24 +105,24 @@ class RiskEngine:
         risk_profile: RiskProfile,
         kill_event: asyncio.Event,
     ):
-        self._risk      = risk_profile
-        self._kill      = kill_event
-        self._status    = RiskStatus()
+        self._risk = risk_profile
+        self._kill = kill_event
+        self._status = RiskStatus()
 
         # PnL tracking per market
-        self._pnl:   Dict[str, PnLSnapshot] = {}
+        self._pnl: dict[str, PnLSnapshot] = {}
         # Inventory tracking: {market_id: {avg_entry, net_qty}}
-        self._inventory: Dict[str, Dict] = {}
+        self._inventory: dict[str, dict] = {}
         # Pending fills awaiting AS measurement
-        self._pending_as: Deque[Tuple[float, FillEvent]] = deque()  # (measure_at, fill)
+        self._pending_as: deque[tuple[float, FillEvent]] = deque()  # (measure_at, fill)
         # Intraday PnL (resets at midnight UTC)
         self._intraday_pnl: float = 0.0
         self._day_start_ts: float = self._get_day_start()
         # Fill latency rolling window (ms)
-        self._latencies: Deque[float] = deque(maxlen=100)
+        self._latencies: deque[float] = deque(maxlen=100)
         # Rolling (ts, cumulative_intraday_pnl) samples for the loss-rate
         # kill switch , bounded to the loss-rate window plus slack.
-        self._pnl_samples: Deque[Tuple[float, float]] = deque()
+        self._pnl_samples: deque[tuple[float, float]] = deque()
 
         self._log = logger.bind(component="risk_engine")
 
@@ -387,16 +387,21 @@ class RiskEngine:
             self._pnl[market_id] = PnLSnapshot(market_id=market_id, ts=time.monotonic())
         return self._pnl[market_id]
 
-    def _get_inventory(self, market_id: str) -> Dict:
+    def _get_inventory(self, market_id: str) -> dict:
         if market_id not in self._inventory:
-            self._inventory[market_id] = {"net_qty": 0.0, "avg_entry": 0.0, "last_mid": 0.0}
+            self._inventory[market_id] = {
+                "net_qty": 0.0,
+                "avg_entry": 0.0,
+                "last_mid": 0.0,
+            }
         return self._inventory[market_id]
 
     @staticmethod
     def _get_day_start() -> float:
         import datetime
-        now = datetime.datetime.now(datetime.timezone.utc)
-        day_start = datetime.datetime(now.year, now.month, now.day, tzinfo=datetime.timezone.utc)
+
+        now = datetime.datetime.now(datetime.UTC)
+        day_start = datetime.datetime(now.year, now.month, now.day, tzinfo=datetime.UTC)
         return day_start.timestamp()
 
     # Properties
@@ -408,5 +413,5 @@ class RiskEngine:
     def status(self) -> RiskStatus:
         return self._status
 
-    def get_pnl_all(self) -> Dict[str, PnLSnapshot]:
+    def get_pnl_all(self) -> dict[str, PnLSnapshot]:
         return dict(self._pnl)

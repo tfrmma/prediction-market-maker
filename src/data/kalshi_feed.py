@@ -16,12 +16,13 @@ than once this year (ticker_v2 retirement, the fixed-point switch, the
 new get_snapshot resync action) so treat anything below as best-effort
 and diff it against a live capture before trusting it in prod.
 """
+
 from __future__ import annotations
 
 import json
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import AsyncIterator, Dict, List, Optional
 
 import structlog
 
@@ -34,8 +35,8 @@ logger = structlog.get_logger(__name__)
 # Domain types
 @dataclass(slots=True)
 class KalshiLevel:
-    price: float   # probability [0, 1]
-    size: float    # contracts (fixed-point, can be fractional)
+    price: float  # probability [0, 1]
+    size: float  # contracts (fixed-point, can be fractional)
 
 
 @dataclass
@@ -44,9 +45,10 @@ class KalshiBookSnapshot:
     Raw bids-only snapshot for BOTH legs of one Kalshi market.
     There is no ask data here by design , see module docstring.
     """
+
     market_ticker: str
-    yes_bids: List[KalshiLevel]   # sorted desc (best first)
-    no_bids:  List[KalshiLevel]   # sorted desc (best first)
+    yes_bids: list[KalshiLevel]  # sorted desc (best first)
+    no_bids: list[KalshiLevel]  # sorted desc (best first)
     seq: int
     timestamp_ms: int
     recv_ts: float
@@ -55,9 +57,9 @@ class KalshiBookSnapshot:
 @dataclass
 class KalshiBookDelta:
     market_ticker: str
-    side: str         # "yes" | "no" , which BID book this delta applies to
-    price: float      # [0, 1]
-    delta: float      # +/- contracts (fixed-point)
+    side: str  # "yes" | "no" , which BID book this delta applies to
+    price: float  # [0, 1]
+    delta: float  # +/- contracts (fixed-point)
     seq: int
     timestamp_ms: int
     recv_ts: float
@@ -68,7 +70,7 @@ class KalshiTrade:
     market_ticker: str
     yes_price: float
     size: float
-    taker_side: str   # "yes" | "no"
+    taker_side: str  # "yes" | "no"
     trade_id: str
     timestamp_ms: int
     recv_ts: float
@@ -78,7 +80,7 @@ class KalshiTrade:
 class KalshiTicker:
     market_ticker: str
     yes_bid: float
-    yes_ask: float          # as reported by ticker channel (may be derived server-side)
+    yes_ask: float  # as reported by ticker channel (may be derived server-side)
     last_price: float
     volume_24h: int
     open_interest: int
@@ -96,14 +98,15 @@ class KalshiOwnFill:
     means an order got routed some other way, current code doesn't
     handle that case, it just logs a warning and skips it.
     """
+
     market_ticker: str
     order_id: str
     trade_id: str
     is_taker: bool
-    yes_side: bool     # side == "yes"
-    yes_price: float   # dollars, always YES-denominated
+    yes_side: bool  # side == "yes"
+    yes_price: float  # dollars, always YES-denominated
     count: float
-    action: str        # "buy" | "sell"
+    action: str  # "buy" | "sell"
     timestamp_ms: int
     recv_ts: float
 
@@ -121,20 +124,19 @@ class KalshiFeed(BaseFeed):
     def __init__(
         self,
         ws_url: str,
-        tickers: List[str],              # e.g. ["BTC-23DEC-T100K"]
+        tickers: list[str],  # e.g. ["BTC-23DEC-T100K"]
         api_key_id: str,
-        private_key_pem: str,            # RSA PKCS8 PEM string
+        private_key_pem: str,  # RSA PKCS8 PEM string
         out_queue,
         health_queue=None,
     ):
         super().__init__(ws_url, "kalshi", out_queue, health_queue)
-        self._tickers        = tickers
-        self._api_key_id     = api_key_id
-        self._rsa            = KalshiRsaSigner(private_key_pem)
-        self._cmd_id         = 0
-        self._seq_by_market: Dict[str, int] = {}
+        self._tickers = tickers
+        self._api_key_id = api_key_id
+        self._rsa = KalshiRsaSigner(private_key_pem)
+        self._cmd_id = 0
+        self._seq_by_market: dict[str, int] = {}
         self._log = logger.bind(venue="kalshi", n_markets=len(tickers))
-
 
     async def _build_subscribe_msgs(self) -> list:
         """
@@ -159,7 +161,7 @@ class KalshiFeed(BaseFeed):
             return
 
         msg_type = msg.get("type", "")
-        data     = msg.get("msg", {})
+        data = msg.get("msg", {})
 
         if msg_type == "orderbook_snapshot":
             for ev in self._parse_book_snapshot(data, raw.recv_ts):
@@ -193,15 +195,20 @@ class KalshiFeed(BaseFeed):
         else:
             self._log.debug("unknown_type", msg_type=msg_type)
 
-    def _extract_sequence(self, payload: bytes) -> Optional[int]:
+    def _extract_sequence(self, payload: bytes) -> int | None:
         try:
             msg = json.loads(payload)
             seq = msg.get("seq")
             return int(seq) if seq is not None else None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- malformed payload, logged,
+            # None is a valid "couldn't tell" signal to the caller
+            # Hot path, called per message, debug-level so a rare
+            # malformed payload doesn't spam logs, but still visible if
+            # someone bumps the log level while chasing a real problem.
+            self._log.debug("sequence_extract_failed", error=str(exc))
             return None
 
-    def _extract_exchange_ts(self, payload: bytes) -> Optional[int]:
+    def _extract_exchange_ts(self, payload: bytes) -> int | None:
         try:
             msg = json.loads(payload)
             m = msg.get("msg") or {}
@@ -214,21 +221,23 @@ class KalshiFeed(BaseFeed):
             if isinstance(ts, (int, float)):
                 return int(ts)
             return None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- malformed payload, logged,
+            # None is a valid "couldn't tell" signal to the caller
+            self._log.debug("exchange_ts_extract_failed", error=str(exc))
             return None
 
     # Parsers
     @staticmethod
-    def _parse_fp_levels(raw: list) -> List[KalshiLevel]:
+    def _parse_fp_levels(raw: list) -> list[KalshiLevel]:
         """
         Parse a Kalshi fixed-point [price_dollars_str, count_fp_str] level
         array. Bids only , arrays are one-sided by construction.
         """
         out = []
-        for entry in (raw or []):
+        for entry in raw or []:
             try:
                 price = float(entry[0])
-                size  = float(entry[1])
+                size = float(entry[1])
                 if size > 0:
                     out.append(KalshiLevel(price=price, size=size))
             except (IndexError, ValueError, TypeError):
@@ -240,7 +249,7 @@ class KalshiFeed(BaseFeed):
         if ticker not in self._tickers:
             return
 
-        seq   = int(data.get("seq", 0))
+        seq = int(data.get("seq", 0))
         ts_ms = int(data.get("ts_ms", data.get("ts", 0)) or 0)
         self._seq_by_market[ticker] = seq
 
@@ -249,10 +258,10 @@ class KalshiFeed(BaseFeed):
         # TODO: confirm yes_dollars_fp/no_dollars_fp against a live capture,
         # docs.kalshi.com has changed this schema twice already this year
         yes_raw = data.get("yes_dollars_fp") or data.get("yes") or []
-        no_raw  = data.get("no_dollars_fp")  or data.get("no")  or []
+        no_raw = data.get("no_dollars_fp") or data.get("no") or []
 
         yes_bids = sorted(self._parse_fp_levels(yes_raw), key=lambda x: -x.price)
-        no_bids  = sorted(self._parse_fp_levels(no_raw),  key=lambda x: -x.price)
+        no_bids = sorted(self._parse_fp_levels(no_raw), key=lambda x: -x.price)
 
         yield KalshiBookSnapshot(
             market_ticker=ticker,
@@ -268,7 +277,7 @@ class KalshiFeed(BaseFeed):
         if ticker not in self._tickers:
             return
 
-        seq   = int(data.get("seq", 0))
+        seq = int(data.get("seq", 0))
         ts_ms = int(data.get("ts_ms", data.get("ts", 0)) or 0)
 
         # Validate sequence continuity per-market
@@ -333,6 +342,7 @@ class KalshiFeed(BaseFeed):
         if ticker not in self._tickers:
             return
         try:
+
             def _dollars(key_dollars: str, key_cents: str) -> float:
                 if key_dollars in data:
                     return float(data[key_dollars])

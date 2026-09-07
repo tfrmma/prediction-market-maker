@@ -13,12 +13,12 @@ Doesn't try to numerically match fair_value.py's single-market p_fair
 for N=2, different functional form (multiplicative here vs additive
 there) and N independent order books don't have to move in lockstep.
 """
+
 from __future__ import annotations
 
 import math
 import time
 from dataclasses import dataclass, field, replace
-from typing import Dict
 
 import numpy as np
 import structlog
@@ -47,22 +47,23 @@ class CategoricalASParams:
     ASBinaryParams.alpha/beta but in log-probability score space. Needs
     its own calibration once there's basket-level fill data, for now
     seeded off the binary defaults."""
-    alpha: float = 0.002        # CVD -> score sensitivity
-    beta: float = 0.001         # OFI (normalized) -> score sensitivity
-    max_flow_adj: float = 2.0   # clip |alpha*cvd + beta*ofi| before it hits the softmax
+
+    alpha: float = 0.002  # CVD -> score sensitivity
+    beta: float = 0.001  # OFI (normalized) -> score sensitivity
+    max_flow_adj: float = 2.0  # clip |alpha*cvd + beta*ofi| before it hits the softmax
     min_ttres_s: float = 3600.0
 
     # Inventory skew / spread (see categorical_skew.py)
     gamma: float = 0.05
-    k: float = 1.5                                  # default arrival intensity
-    k_per_outcome: Dict[str, float] = field(default_factory=dict)
+    k: float = 1.5  # default arrival intensity
+    k_per_outcome: dict[str, float] = field(default_factory=dict)
     min_half_spread: float = 0.005
     max_half_spread: float = 0.08
     max_skew: float = 0.10
 
     # Per-outcome Prelec kappa (Kalshi longshot bias), keyed by outcome_id.
     # Outcomes not present here get no bias correction.
-    prelec_kappa: Dict[str, float] = field(default_factory=dict)
+    prelec_kappa: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -70,10 +71,10 @@ class CategoricalFairValueResult:
     event_id: str
     ts: float
 
-    p_fair: Dict[str, float]            # softmax output, sums to 1 by construction
-    p_base: Dict[str, float]            # market mid per outcome, post bias-correction
-    scores: Dict[str, float]            # ln(p_base_i) + flow adjustment, pre-softmax
-    flow_adjustment: Dict[str, float]   # alpha*cvd + beta*ofi per outcome, clipped
+    p_fair: dict[str, float]  # softmax output, sums to 1 by construction
+    p_base: dict[str, float]  # market mid per outcome, post bias-correction
+    scores: dict[str, float]  # ln(p_base_i) + flow adjustment, pre-softmax
+    flow_adjustment: dict[str, float]  # alpha*cvd + beta*ofi per outcome, clipped
 
     should_quote: bool
     is_stale: bool = False
@@ -82,15 +83,17 @@ class CategoricalFairValueResult:
 class CategoricalFairValueEngine:
     """Stateless. Basket in, consistent fair-value vector out."""
 
-    STALE_AGE_S = 5.0   # same threshold fair_value.py uses per-market
+    STALE_AGE_S = 5.0  # same threshold fair_value.py uses per-market
 
-    def compute(self, basket: CategoricalMarketState, params: CategoricalASParams) -> CategoricalFairValueResult:
+    def compute(
+        self, basket: CategoricalMarketState, params: CategoricalASParams
+    ) -> CategoricalFairValueResult:
         now = time.time()
         outcome_ids = list(basket.outcomes.keys())
 
-        p_base: Dict[str, float] = {}
-        flow_adj: Dict[str, float] = {}
-        scores: Dict[str, float] = {}
+        p_base: dict[str, float] = {}
+        flow_adj: dict[str, float] = {}
+        scores: dict[str, float] = {}
 
         for oid in outcome_ids:
             state = basket.outcomes[oid]
@@ -117,7 +120,8 @@ class CategoricalFairValueEngine:
         ttres_s = min(basket.outcomes[oid].time_to_resolution_s for oid in outcome_ids)
         book_ages = [
             now - (basket.outcomes[oid].book_ts_ms / 1000.0)
-            for oid in outcome_ids if basket.outcomes[oid].book_ts_ms
+            for oid in outcome_ids
+            if basket.outcomes[oid].book_ts_ms
         ]
         is_stale = bool(book_ages) and max(book_ages) > self.STALE_AGE_S
 
@@ -164,13 +168,18 @@ class CategoricalParameterCalibrator:
     N_DELTA_BUCKETS = 10
     MIN_BUCKET_OBS = 5
 
-    def __init__(self, event_id: str, base_params: CategoricalASParams, fill_obs_window_s: float = 1.0):
+    def __init__(
+        self,
+        event_id: str,
+        base_params: CategoricalASParams,
+        fill_obs_window_s: float = 1.0,
+    ):
         self._event_id = event_id
         self._params = base_params
-        self._fill_obs_window_s = fill_obs_window_s   # see calibrate_k_from_fills
-        self._X: list = []              # [(cvd_i, ofi_i), ...] pooled across outcomes
-        self._y: list = []              # [delta_ln_p_i_next, ...]
-        self._fill_obs: list = []       # [(delta, filled), ...]
+        self._fill_obs_window_s = fill_obs_window_s  # see calibrate_k_from_fills
+        self._X: list[tuple[float, float]] = []  # [(cvd_i, ofi_i), ...] pooled across outcomes
+        self._y: list[float] = []  # [delta_ln_p_i_next, ...]
+        self._fill_obs: list[tuple[float, bool]] = []  # [(delta, filled), ...]
         self._log = logger.bind(component="categorical_calibrator", event_id=event_id)
 
     def observe_flow(self, cvd: float, ofi_norm: float, delta_ln_p_next: float) -> None:
@@ -215,7 +224,9 @@ class CategoricalParameterCalibrator:
             self._params = replace(self._params, alpha=alpha_new, beta=beta_new)
             self._log.info(
                 "categorical_flow_params_calibrated",
-                alpha=round(alpha_new, 6), beta=round(beta_new, 6), n_obs=len(self._X),
+                alpha=round(alpha_new, 6),
+                beta=round(beta_new, 6),
+                n_obs=len(self._X),
             )
         except np.linalg.LinAlgError as exc:
             self._log.warning("flow_calibration_failed", error=str(exc))
@@ -256,7 +267,7 @@ class CategoricalParameterCalibrator:
                 continue
             rate = filled[mask].mean()
             if rate <= 0 or rate >= 1:
-                continue   # can't invert a 0% or saturated 100% bucket
+                continue  # can't invert a 0% or saturated 100% bucket
             lam_hat = -math.log(1 - rate) / self._fill_obs_window_s
             bucket_delta.append(float(deltas[mask].mean()))
             bucket_lambda.append(lam_hat)
@@ -281,14 +292,17 @@ class CategoricalParameterCalibrator:
             return self._params.k
 
     def calibrate_gamma_from_drawdown(
-        self, max_drawdown_usd: float, notional_usd: float, sigma_p: float = 0.10,
+        self,
+        max_drawdown_usd: float,
+        notional_usd: float,
+        sigma_p: float = 0.10,
     ) -> float:
         """gamma ~= 2*max_drawdown / (notional * sigma_p^2), same CARA
         risk-tolerance approximation as the binary calibrator."""
         if notional_usd <= 0 or sigma_p <= 0:
             return self._params.gamma
 
-        gamma = float(np.clip(2 * max_drawdown_usd / (notional_usd * sigma_p ** 2), 0.001, 1.0))
+        gamma = float(np.clip(2 * max_drawdown_usd / (notional_usd * sigma_p**2), 0.001, 1.0))
         self._params = replace(self._params, gamma=gamma)
         self._log.info("gamma_calibrated", gamma=round(gamma, 5))
         return gamma
