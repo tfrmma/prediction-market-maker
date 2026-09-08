@@ -6,7 +6,7 @@ This signs and submits live orders, tracks real inventory and collateral, and ha
 
 ## Architecture
 
-Rendered natively by GitHub with pan and zoom (hover the diagram for the zoom controls, or pinch/scroll to explore). Color = layer: blue is data, green is binary pricing, purple is categorical pricing, amber is execution, red is risk, yellow is inventory, teal is hedging.
+Color = layer: blue is data, green is binary pricing, purple is categorical pricing, amber is execution, red is risk, yellow is inventory, teal is hedging.
 
 ```mermaid
 flowchart TB
