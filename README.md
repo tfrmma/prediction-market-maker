@@ -6,60 +6,101 @@ This signs and submits live orders, tracks real inventory and collateral, and ha
 
 ## Architecture
 
+Rendered natively by GitHub with pan and zoom (hover the diagram for the zoom controls, or pinch/scroll to explore). Color = layer: blue is data, green is binary pricing, purple is categorical pricing, amber is execution, red is risk, yellow is inventory, teal is hedging.
+
+```mermaid
+flowchart TB
+    subgraph DATA["Data layer"]
+        direction TB
+        PF["PolymarketFeed"]
+        KF["KalshiFeed"]
+        UB["UnifiedBook<br/>YES/NO matrix, OFI, CVD"]
+        BR["BookRegistry"]
+        PF --> UB
+        KF --> UB
+        UB --> BR
+    end
+
+    EGC["EventGroupConfig<br/>Settings.event_groups"]
+    CBA["CategoricalBookAggregator<br/>buffers into one basket"]
+    EGC --> CBA
+    BR -- "per-outcome<br/>MarketState" --> CBA
+
+    SL{{"Strategy loop<br/>market in an event group?"}}
+    BR --> SL
+
+    subgraph BINPRICE["Binary pricing"]
+        direction TB
+        FVE["FairValueEngine<br/>A-S + Prelec correction"]
+        PC["ParameterCalibrator<br/>rolling OLS + drawdown gamma"]
+        PC -. "calibrates<br/>alpha / beta / gamma" .-> FVE
+    end
+
+    subgraph CATPRICE["Categorical pricing"]
+        direction TB
+        CCE["CategoricalCovarianceEstimator<br/>ALR-space EWMA, Sigma"]
+        CFV["CategoricalFairValueEngine<br/>softmax, sum(p_fair) = 1"]
+        CSE["CategoricalSkewEngine<br/>Gueant multi-asset skew"]
+        CPC["CategoricalParameterCalibrator<br/>OLS + Poisson k-fit + reference reset"]
+        CCE --> CSE
+        CFV --> CSE
+        CPC -. "alpha / beta" .-> CFV
+        CPC -. "k / gamma" .-> CSE
+        CPC -. "reference reset" .-> CCE
+    end
+
+    SL -- "binary market" --> FVE
+    SL -- "event outcome" --> CBA
+    CBA -- "full basket" --> CCE
+    CBA -- "full basket" --> CFV
+
+    subgraph EXEC["Execution (shared)"]
+        direction TB
+        OM["OrderManager<br/>Polymarket CLOB V2"]
+        KOM["KalshiOrderManager"]
+    end
+
+    FVE --> OM
+    FVE --> KOM
+    CSE -- "one quote<br/>per outcome" --> OM
+    CSE -- "one quote<br/>per outcome" --> KOM
+
+    IM["InventoryManager<br/>VWAP, collateral,<br/>basket-netted concentration"]
+    RE["RiskEngine<br/>kill switch, PnL decomposition"]
+    HE["HedgeEngine<br/>BS digital delta"]
+    HL(["Hyperliquid perps"])
+
+    OM --> IM
+    KOM --> IM
+    IM --> RE
+    IM --> HE
+    HE --> HL
+    RE -. "kill_event" .-> OM
+    RE -. "kill_event" .-> KOM
+
+    SR["StartupReconciler<br/>flattens stale orders on boot"]
+    SR -. "runs once,<br/>before the loop starts" .-> OM
+
+    classDef data fill:#1a3a5c,stroke:#5a9fd4,color:#e8f2fc
+    classDef binary fill:#1a4d2e,stroke:#5cb87a,color:#e8f7ed
+    classDef categorical fill:#4a2d5c,stroke:#b47fd4,color:#f5ecfc
+    classDef exec fill:#4d3a1a,stroke:#d4a55a,color:#fcf2e3
+    classDef risk fill:#5c1a1a,stroke:#d45a5a,color:#fce8e8
+    classDef inv fill:#5c4a1a,stroke:#d4b45a,color:#fcf5e3
+    classDef hedge fill:#1a4d4d,stroke:#5ad4d4,color:#e3fcfc
+    classDef routing fill:#2c2c2a,stroke:#b4b2a9,color:#f1efe8
+
+    class PF,KF,UB,BR,EGC,CBA data
+    class FVE,PC binary
+    class CCE,CFV,CSE,CPC categorical
+    class OM,KOM,SR exec
+    class RE risk
+    class IM inv
+    class HE,HL hedge
+    class SL routing
 ```
-                         ORCHESTRATOR (src/main.py)
-                    asyncio task graph, uvloop, kill_event
 
-  DATA LAYER              STRATEGY LOOP              RISK ENGINE
-                                                       (independent task)
-  PolymarketFeed   -->    FairValueEngine
-  KalshiFeed               - A-S binary               Drawdown monitor
-                            - Flow adjustment           Loss-rate monitor
-  UnifiedBook      -->      - Prelec correction        API failure counter
-   - YES/NO matrix                                     Book stale watchdog
-   - OFI / CVD              OrderManager                Latency spike detect
-   - Arb signal              - Cancel/replace
-                             - Flickering filter        PnL decomposition:
-  BookRegistry               - STP guard                 spread_capture
-                                                          inventory_pnl
-                            KalshiOrderManager             adverse_selection
-                             - same, Kalshi wire format
-
-                            HedgeEngine
-                             - BS digital delta    --> Hyperliquid perp
-                             - Correlation filter
-                             - real phantom-agent signing
-
-                            InventoryManager
-                             - VWAP cost basis, both legs
-                             - Collateral tracking
-                             - Concentration limits, basket-netted
-                               for markets in an event group
-
-  StartupReconciler: on boot, pulls real positions and cancels any
-  resting orders left over from a previous run, before the strategy
-  loop places anything new.
-
-  CATEGORICAL (N-outcome) PATH, parallel to the binary one above,
-  same OrderManager/KalshiOrderManager/HedgeEngine/InventoryManager
-  underneath, only the pricing layer differs:
-
-  EventGroupConfig  -->  CategoricalBookAggregator  -->  CategoricalCovarianceEstimator
-   (N outcomes,             (buffers per-outcome           (ALR-space online EWMA,
-    Settings.event_groups)   MarketState updates            probability-space output,
-                              into one basket)                see design decisions below)
-                                     |
-                                     v
-                          CategoricalFairValueEngine        CategoricalSkewEngine
-                           (softmax, sum(p_fair)=1)   -->     (Guéant multi-asset,
-                                                                sum(p_reservation)=1)
-                                     |
-                                     v
-                     Orchestrator._handle_categorical_update
-                      one FairValueResult-shaped quote per outcome,
-                      _place_quotes_and_hedge is shared with the
-                      binary path unchanged
-```
+Binary markets and categorical event outcomes both flow through the same `BookRegistry`, split at the strategy loop's routing decision, and reconverge at `OrderManager`/`KalshiOrderManager`, so a categorical outcome's quote goes through the exact same cancel/replace, flickering-filter, and STP-guard machinery a standalone binary market's does. `StartupReconciler` runs once at boot, before either path starts placing anything.
 
 ### Module map
 
