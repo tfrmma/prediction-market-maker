@@ -138,9 +138,9 @@ class BinaryDeltaCalc:
     ) -> float:
         """
         Delta of a cash-or-nothing CALL digital option.
-        Returns ∂C/∂S where C ∈ [0,1].
+        Returns ∂C/∂S where C = e^(-r·(T-t))·N(d₂) ∈ [0,1].
 
-        Δ = φ(d₂) / (S·σ·√(T-t))
+        Δ = e^(-r·(T-t))·φ(d₂) / (S·σ·√(T-t))
 
         This is positive: higher S → higher P(YES for >K contract).
         """
@@ -153,7 +153,12 @@ class BinaryDeltaCalc:
         # Standard normal PDF
         phi_d2 = math.exp(-0.5 * d2**2) / math.sqrt(2 * math.pi)
 
-        delta = phi_d2 / (S * sigma * sqrt_Tt)
+        # Discount factor was missing here, dormant while every call site used
+        # the r=0.0 default (e^0=1, no-op), but wrong the moment r isn't zero.
+        # Caught this with a symbolic derivation against the true d/dS of a
+        # discounted cash-or-nothing call, not just eyeballing the formula.
+        discount = math.exp(-r * T_t)
+        delta = discount * phi_d2 / (S * sigma * sqrt_Tt)
 
         # Clamp to reasonable bounds
         return min(max(delta, 0.0), 0.1)  # max Δ per $1 move in S
